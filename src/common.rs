@@ -1072,6 +1072,28 @@ pub fn check_software_update() {
     }
     let opt = LocalConfig::get_option(keys::OPTION_ENABLE_CHECK_UPDATE);
     if config::option2bool(keys::OPTION_ENABLE_CHECK_UPDATE, &opt) {
+        #[cfg(windows)]
+        if !crate::platform::windows::is_root() {
+            use std::os::windows::process::CommandExt;
+            // Run only the locally installed notifier, never a downloaded script.
+            std::thread::spawn(|| {
+                if let Err(e) = std::process::Command::new(
+                    r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                )
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-File",
+                    r"C:\Program Files\RustDesk\Check-PrivateUpdate.ps1",
+                ])
+                .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
+                .status()
+                {
+                    log::warn!("Private release check failed: {e}");
+                }
+            });
+        }
+        #[cfg(not(windows))]
         std::thread::spawn(move || allow_err!(do_check_software_update()));
     }
 }
@@ -1182,6 +1204,15 @@ fn process_software_update_check_response(bytes: Bytes) -> ResultType<()> {
     Ok(())
 }
 
+// Never feed private releases to the official unattended installer.
+// Keep the original signature checks intact for other platforms.
+#[cfg(windows)]
+pub fn do_check_software_update() -> hbb_common::ResultType<()> {
+    clear_software_update_url();
+    Ok(())
+}
+
+#[cfg(not(windows))]
 // No need to check `danger_accept_invalid_cert` for now.
 // Because the url is always `https://api.rustdesk.com/version/latest`.
 #[tokio::main(flavor = "current_thread")]

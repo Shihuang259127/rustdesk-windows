@@ -764,6 +764,27 @@ pub mod amyuni_idd {
         Ok(())
     }
 
+    // A new Amyuni output may inherit an inactive or cloned layout. Only
+    // extend after the driver's normal wait, for a monitor we just requested.
+    fn activate_privacy_monitor(cancelled: &impl Fn() -> bool) -> ResultType<()> {
+        use ::windows::Win32::Devices::Display::{SetDisplayConfig, SDC_APPLY, SDC_TOPOLOGY_EXTEND};
+
+        if get_monitor_count() == 0 && !cancelled() {
+            let rc = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) };
+            if rc != 0 {
+                return Err(std::io::Error::from_raw_os_error(rc).into());
+            }
+            let start = Instant::now();
+            while get_monitor_count() == 0 && start.elapsed() < Duration::from_secs(5) {
+                if cancelled() {
+                    bail!("Privacy mode preparation cancelled.");
+                }
+                std::thread::sleep(PRIVACY_INITIALIZATION_POLL);
+            }
+        }
+        finish_privacy_initialization()
+    }
+
     fn finish_privacy_initialization() -> ResultType<()> {
         if PRIVACY_INITIALIZATION_PENDING.load(atomic::Ordering::Relaxed) {
             wait_for_privacy_display_stability()?;
@@ -844,7 +865,7 @@ pub mod amyuni_idd {
         }
         plug_in_monitor_(true, is_async, Some(PRIVACY_MONITOR_TIMEOUT))?;
         // Complete observation even if cancelled, so a retry can reuse the result.
-        if let Err(error) = finish_privacy_initialization() {
+        if let Err(error) = activate_privacy_monitor(&cancelled) {
             let cleanup = cleanup_prepared_monitor();
             hbb_common::throttled_log!(
                 DIAGNOSTIC_LOG_INTERVAL,

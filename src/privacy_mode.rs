@@ -307,17 +307,87 @@ async fn turn_on_privacy_async(
             #[cfg(windows)]
             prepared_display,
         );
-        let _ = tx.send(res);
+        if matches!(tx.send(res), Err(Some(Ok(true)))) {
+            // The connection can disappear while Windows is switching displays.
+            // Do not leave privacy mode enabled without a caller to own it.
+            if let Some(Err(err)) = turn_off_privacy(conn_id, None) {
+                hbb_common::log::error!("Failed to restore cancelled privacy mode: {err}");
+            }
+        }
     });
-    // Wait at most 7.5 seconds for the result.
-    // Because it may take a long time to turn on the privacy mode with amyuni idd.
-    // Some laptops may take time to plug in a virtual display.
-    match hbb_common::timeout(7500, rx).await {
-        Ok(res) => match res {
-            Ok(res) => res,
-            Err(e) => Some(Err(anyhow!(e.to_string()))),
-        },
+    // Windows display configuration calls cannot be cancelled. Await their
+    // result instead of reporting a timeout while a detached worker can still
+    // enable privacy mode after the caller was told it failed.
+    match rx.await {
+        Ok(res) => res,
         Err(e) => Some(Err(anyhow!(e.to_string()))),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod async_privacy_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    struct PendingPrivacyMode {
+        entered: mpsc::Sender<()>,
+        finish: Mutex<mpsc::Receiver<()>>,
+        impl_key: String,
+    }
+
+    impl PrivacyMode for PendingPrivacyMode {
+        fn is_async_privacy_mode(&self) -> bool {
+            true
+        }
+        fn init(&self) -> ResultType<()> {
+            Ok(())
+        }
+        fn clear(&mut self) {}
+        fn turn_on_privacy(&mut self, _conn_id: i32) -> ResultType<bool> {
+            self.entered.send(())?;
+            self.finish.lock().unwrap().recv()?;
+            Ok(true)
+        }
+        fn turn_off_privacy(
+            &mut self,
+            _conn_id: i32,
+            _state: Option<PrivacyModeState>,
+        ) -> ResultType<()> {
+            Ok(())
+        }
+        fn pre_conn_id(&self) -> i32 {
+            INVALID_PRIVACY_MODE_CONN_ID
+        }
+        fn get_impl_key(&self) -> &str {
+            &self.impl_key
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_display_switch_returns_its_result_instead_of_a_premature_timeout() {
+        let (entered, ready) = mpsc::channel();
+        let (finish, wait) = mpsc::channel();
+        let impl_key = DEFAULT_PRIVACY_MODE_IMPL.to_string();
+        let original = PRIVACY_MODE
+            .lock()
+            .unwrap()
+            .replace(Box::new(PendingPrivacyMode {
+                entered,
+                finish: Mutex::new(wait),
+                impl_key: impl_key.clone(),
+            }));
+        let pending = tokio::spawn(turn_on_privacy_async(impl_key, 42, None));
+        tokio::task::spawn_blocking(move || ready.recv().unwrap())
+            .await
+            .unwrap();
+        tokio::time::advance(std::time::Duration::from_secs(8)).await;
+        tokio::task::yield_now().await;
+        let returned_before_windows_finished = pending.is_finished();
+        finish.send(()).unwrap();
+        let result = pending.await.unwrap();
+        *PRIVACY_MODE.lock().unwrap() = original;
+        assert!(!returned_before_windows_finished);
+        assert!(matches!(result, Some(Ok(true))));
     }
 }
 
