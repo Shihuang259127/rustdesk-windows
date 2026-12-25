@@ -3,8 +3,9 @@ $ErrorActionPreference = 'Stop'
 $target = 'C:\Program Files\RustDesk'
 $names = @('librustdesk.dll','WindowInjection.dll','Check-PrivateUpdate.ps1')
 $original = @{
-    'librustdesk.dll'='0CD52912D9A428044627A2F74CFB8FE7E7D0BA05D48F1296428442F2F4DCF05E'
-    'WindowInjection.dll'='F6E467677AA14A3D71EADDAE37335B037E98C93192354507A51621EB1AD7F76E'
+    'librustdesk.dll'='B2835A1CFC0558C478076171E25266D59B7695123C6E1C6114B701CAC25C6DF6'
+    'WindowInjection.dll'='AF361FADE46CD46F708CABDCF05773B4C2D3553BDB175C4D66C3357754F3AE53'
+    'Check-PrivateUpdate.ps1'='E6918D72C15D054546F30FC2257415160711711BB0114C765A86BDE423E5A504'
 }
 $exe = Join-Path $target 'RustDesk.exe'
 if ((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -ne '1.5.5+73') { throw 'Expected RustDesk 1.5.5+73' }
@@ -50,16 +51,13 @@ try {
         Assert-FileHash (Join-Path $target $name) $manifest.$name
     }
     if ($running) { Start-RustDeskAfterUpdate }
-    "Installed v1.5.5-win.1. Backup $backup"
+    "Installed v1.5.5-win.2. Backup $backup"
 } catch {
     $failure = $_
     Stop-RustDeskForUpdate
     foreach ($name in $original.Keys) {
         Copy-Item -LiteralPath (Join-Path $backup $name) -Destination $target -Force
         Assert-FileHash (Join-Path $target $name) $original[$name]
-    }
-    if (Test-Path -LiteralPath 'C:\Program Files\RustDesk\Check-PrivateUpdate.ps1') {
-        Remove-Item -LiteralPath 'C:\Program Files\RustDesk\Check-PrivateUpdate.ps1'
     }
     if ($running) { Start-RustDeskAfterUpdate }
     throw $failure

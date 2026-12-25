@@ -3,7 +3,7 @@ param([switch]$Force, [switch]$CheckOnly)
 
 $ErrorActionPreference = 'Stop'
 $repo = 'Shihuang259127/rustdesk-windows'
-$current = [version]'1.5.5.1'
+$current = [version]'1.5.5.2'
 $gh = 'C:\Program Files\GitHub CLI\gh.exe'
 $cache = Join-Path $env:LOCALAPPDATA 'RustDesk\private-update.json'
 $env:GH_PROMPT_DISABLED = '1'

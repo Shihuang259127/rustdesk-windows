@@ -764,16 +764,75 @@ pub mod amyuni_idd {
         Ok(())
     }
 
-    // A new Amyuni output may inherit an inactive or cloned layout. Only
-    // extend after the driver's normal wait, for a monitor we just requested.
-    fn activate_privacy_monitor(cancelled: &impl Fn() -> bool) -> ResultType<()> {
-        use ::windows::Win32::Devices::Display::{SetDisplayConfig, SDC_APPLY, SDC_TOPOLOGY_EXTEND};
-
-        if get_monitor_count() == 0 && !cancelled() {
-            let rc = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) };
+    // A global extend request can succeed while leaving the Amyuni target
+    // inactive on multi-monitor systems. Preserve active paths and their modes.
+    fn attach_privacy_output() -> ResultType<()> {
+        use ::windows::Win32::Devices::Display::*;
+        use ::windows::Win32::Graphics::Gdi::{
+            DISPLAYCONFIG_PATH_ACTIVE, DISPLAYCONFIG_PATH_MODE_IDX_INVALID,
+        };
+        let (mut n, mut k) = (0, 0);
+        unsafe { GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &mut n, &mut k) }.ok()?;
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); n as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); k as usize];
+        unsafe {
+            QueryDisplayConfig(
+                QDC_ALL_PATHS,
+                &mut n,
+                paths.as_mut_ptr(),
+                &mut k,
+                modes.as_mut_ptr(),
+                None,
+            )
+        }
+        .ok()?;
+        paths.truncate(n as usize);
+        modes.truncate(k as usize);
+        let mut active: Vec<_> = paths
+            .iter()
+            .copied()
+            .filter(|path| path.flags & DISPLAYCONFIG_PATH_ACTIVE != 0)
+            .collect();
+        if active.is_empty() {
+            bail!("No active desktop to extend.");
+        }
+        let mut extra = paths
+            .into_iter()
+            .find(|path| {
+                if path.flags & DISPLAYCONFIG_PATH_ACTIVE != 0
+                    || !path.targetInfo.targetAvailable.as_bool()
+                {
+                    return false;
+                }
+                let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+                source.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                    size: std::mem::size_of_val(&source) as u32,
+                    adapterId: path.sourceInfo.adapterId,
+                    id: path.sourceInfo.id,
+                };
+                (unsafe { DisplayConfigGetDeviceInfo(&mut source.header) == 0 })
+                    && windows::is_inactive_amyuni_source(&source.viewGdiDeviceName)
+            })
+            .ok_or_else(|| hbb_common::anyhow::anyhow!("No available inactive Amyuni output."))?;
+        // Windows selects the preferred mode and position for just the new target.
+        extra.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        extra.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        extra.flags = DISPLAYCONFIG_PATH_ACTIVE;
+        active.push(extra);
+        for operation in [SDC_VALIDATE, SDC_APPLY] {
+            let flags = SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | operation;
+            let rc = unsafe { SetDisplayConfig(Some(&active), Some(&modes), flags) };
             if rc != 0 {
                 return Err(std::io::Error::from_raw_os_error(rc).into());
             }
+        }
+        Ok(())
+    }
+
+    fn activate_privacy_monitor(cancelled: &impl Fn() -> bool) -> ResultType<()> {
+        if get_monitor_count() == 0 && !cancelled() {
+            attach_privacy_output()?;
             let start = Instant::now();
             while get_monitor_count() == 0 && start.elapsed() < Duration::from_secs(5) {
                 if cancelled() {
@@ -999,6 +1058,26 @@ pub mod amyuni_idd {
         use std::sync::mpsc::{channel, RecvTimeoutError};
 
         #[test]
+        #[ignore = "Requires an installed Amyuni driver and temporarily adds a monitor"]
+        fn prepare_and_remove_temporary_privacy_output() {
+            let before = windows::get_device_names(None);
+            assert!(!before.is_empty());
+            assert_eq!(get_monitor_count(), 0);
+            assert!(windows::get_display_drivers()
+                .iter()
+                .any(|(s, c)| { s == super::super::AMYUNI_IDD_DEVICE_STRING && *c == 0 }));
+            let result = prepare_privacy_monitor(|| false).unwrap();
+            assert_eq!(result, Some(PRIVACY_MONITOR_INDEX));
+            let during = windows::get_device_names(None);
+            let count = get_monitor_count();
+            cleanup_prepared_monitor().unwrap();
+            assert_eq!(count, 1);
+            assert!(before.iter().all(|name| during.contains(name)));
+            assert_eq!(get_monitor_count(), 0);
+            assert_eq!(windows::get_device_names(None), before);
+        }
+
+        #[test]
         fn restart_unplugs_only_the_recorded_amyuni_display() {
             let saved = r"\\.\DISPLAY2";
             let display = format!("{saved}\0");
@@ -1085,6 +1164,27 @@ mod windows {
         } else {
             &device_name[..name.len()] == name && device_name.as_bytes()[name.len() as usize] == 0
         }
+    }
+
+    pub(super) fn is_inactive_amyuni_source(name: &[u16; 32]) -> bool {
+        let mut dd: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
+        dd.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as DWORD;
+        for index in 0.. {
+            if unsafe { EnumDisplayDevicesW(null_mut(), index, &mut dd, 0) } == FALSE {
+                break;
+            }
+            if dd.DeviceName.split(|c| *c == 0).next() == name.split(|c| *c == 0).next() {
+                return dd.StateFlags & (DISPLAY_DEVICE_ACTIVE | DISPLAY_DEVICE_MIRRORING_DRIVER)
+                    == 0
+                    && dd
+                        .DeviceString
+                        .iter()
+                        .copied()
+                        .zip(super::AMYUNI_IDD_DEVICE_STRING.encode_utf16())
+                        .all(|(a, b)| a == b);
+            }
+        }
+        false
     }
 
     pub(super) fn get_device_names(device_string: Option<&str>) -> Vec<String> {
