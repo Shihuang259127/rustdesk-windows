@@ -10,7 +10,7 @@
 
 ## 更新来源
 
-启用“检查更新”后，Windows 客户端启动时调用 `Check-PrivateUpdate.ps1`。文件名和缓存名为兼容旧版保留。脚本匿名读取本仓库的 GitHub Releases API，每个自然日成功检查一次，只接受 `vX.Y.Z-win.N` 正式标签，按数字比较。用户确认后仅打开发布页。可运行 `.\Check-PrivateUpdate.ps1 -Force -CheckOnly` 自检。
+启用“检查更新”后，Windows 客户端启动时调用 `Check-PrivateUpdate.ps1`。文件名和缓存名为兼容旧版保留。脚本匿名读取本仓库最新正式发布页的跳转地址，不消耗 GitHub REST API 配额，每个自然日成功检查一次，只接受 `vX.Y.Z-win.N` 正式标签，按数字比较。用户确认后仅打开发布页。可运行 `.\Check-PrivateUpdate.ps1 -Force -CheckOnly` 自检。
 
 [发布工作流](../.github/workflows/private-windows.yml) 每天北京时间 06:23 计划检查官方正式版。仅当上游版本较新时，才构建 Windows 补丁。手动运行且版本相同时只验证补丁。最近五次失败中有相同版本的准备任务时，定时检查跳过重试，修复后可手动触发。只有发布任务可写入仓库。
 

@@ -21,10 +21,23 @@ if (!$Force -and (Test-Path -LiteralPath $cache)) {
         }
     } catch { Write-Verbose 'Ignoring invalid check cache.' }
 }
-$headers = @{ 'User-Agent'='RustDesk-Windows-Update'; Accept='application/vnd.github+json' }
-$info = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" -Headers $headers -TimeoutSec 15 -MaximumRedirection 0
-if ($info.draft -or $info.prerelease) { throw 'Stable release required.' }
-$release = $info.tag_name
+# Read GitHub's stable release redirect without consuming REST API quota.
+$prefix = "https://github.com/$repo/releases/tag/"
+$request = [Net.WebRequest]::Create("https://github.com/$repo/releases/latest")
+$request.Method = 'HEAD'
+$request.UserAgent = 'RustDesk-Windows-Update'
+$request.AllowAutoRedirect = $false
+$request.Timeout = 15000
+$response = $request.GetResponse()
+try {
+    $location = [string]$response.Headers['Location']
+    if ([int]$response.StatusCode -ne 302 -or !$location.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Unexpected release redirect.'
+    }
+    $release = $location.Substring($prefix.Length)
+} finally {
+    $response.Dispose()
+}
 $latest = Get-ReleaseVersion $release
 $newer = $latest -gt $current
 if (!$CheckOnly) {
