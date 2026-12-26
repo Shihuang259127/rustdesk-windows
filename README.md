@@ -1,3 +1,32 @@
+# RustDesk Windows 隐私屏定制版
+
+[下载最新补丁](https://github.com/Shihuang259127/rustdesk-windows/releases/latest) · [安装、回退与构建](windows-private/README.md) · [查看构建记录](https://github.com/Shihuang259127/rustdesk-windows/actions/workflows/private-windows.yml)
+
+本项目基于 [RustDesk](https://github.com/rustdesk/rustdesk)，专注于 **Windows x64 被控端**。手机和平板可以继续使用官方客户端。补丁由社区维护，未经 RustDesk 官方签名。
+
+| 功能 | 行为 | 使用前请注意 |
+| --- | --- | --- |
+| 隐私模式 1 | 实体屏覆盖纯黑遮罩并隐藏光标，退出后恢复 | 屏幕背光仍亮，建议先用这个模式 |
+| 隐私模式 2 | 尝试激活已创建但未启用的 Amyuni 虚拟屏，改善多显示器切换 | 依赖驱动，切换时可能移动窗口或暂时黑屏 |
+| 定制版更新 | 客户端每天检查本仓库的正式版，发现新版后提示 | 无需 GitHub 登录，不会自动安装 |
+
+## 快速安装
+
+1. 在 [Releases](https://github.com/Shihuang259127/rustdesk-windows/releases) 选择与官方 Windows x64 客户端匹配的补丁。下载带有 `win.N` 的 ZIP，核对 SHA-256。GitHub 自动生成的 Source code 压缩包不含安装文件。
+2. 安装对应版本的官方 x64 MSI 后，完整解压补丁。对于 **1.5.5+73**，可直接使用 **v1.5.5-win.2** 的 `-public.zip`。
+3. 在解压目录打开管理员 PowerShell，运行 `.\Install.ps1`。脚本会先校验并备份文件，然后重启 RustDesk 服务。**远控会断开，请在电脑旁操作。**
+4. 重新连接，选择隐私模式并打开开关。确认实体屏已遮挡、远端可操作，再处理隐私内容。退出后检查显示布局和光标。
+
+## 项目范围
+
+这里维护 Windows 客户端补丁和发布流程。网络连接沿用上游客户端逻辑，不包含自建服务器、P2P 协商改动、账号或连接配置。官方安装程序可能覆盖定制 DLL，升级时请按对应 Release 的说明操作。
+
+主项目沿用 [AGPL-3.0](LICENCE)，遮罩组件采用 [MIT](windows-private/LICENSE-mode1.txt)。下方保留上游介绍和跨平台编译资料，定制版请使用上方下载入口。
+
+---
+
+## 上游 RustDesk 项目说明
+
 <p align="center">
   <img src="res/logo-header.svg" alt="RustDesk - Your remote desktop"><br>
   <a href="#raw-steps-to-build">Build</a> •

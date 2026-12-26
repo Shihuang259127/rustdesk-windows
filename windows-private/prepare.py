@@ -24,4 +24,4 @@ for path, expected in checks.items():
     for marker in expected:
         if marker.encode() not in data:
             raise RuntimeError(f"{path}: missing {marker}")
-print(f"Both privacy patches and private notifier applied to {version}")
+print(f"Both privacy patches and release notifier applied to {version}")

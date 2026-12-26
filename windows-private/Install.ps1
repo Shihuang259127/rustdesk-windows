@@ -2,13 +2,20 @@
 $ErrorActionPreference = 'Stop'
 $target = 'C:\Program Files\RustDesk'
 $names = @('librustdesk.dll','WindowInjection.dll','Check-PrivateUpdate.ps1')
-$original = @{
-    'librustdesk.dll'='B2835A1CFC0558C478076171E25266D59B7695123C6E1C6114B701CAC25C6DF6'
-    'WindowInjection.dll'='AF361FADE46CD46F708CABDCF05773B4C2D3553BDB175C4D66C3357754F3AE53'
-    'Check-PrivateUpdate.ps1'='E6918D72C15D054546F30FC2257415160711711BB0114C765A86BDE423E5A504'
+$base = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'Base.json') | ConvertFrom-Json
+$original = @{}
+foreach ($name in 'librustdesk.dll','WindowInjection.dll') { $original[$name] = $base.hashes.$name }
+# Some releases also accept a known earlier pair of custom DLLs.
+foreach ($pair in $base.upgrades) {
+    if ((Get-FileHash (Join-Path $target 'librustdesk.dll')).Hash -eq $pair.'librustdesk.dll') {
+        foreach ($name in 'librustdesk.dll','WindowInjection.dll') { $original[$name] = $pair.$name }
+        break
+    }
 }
 $exe = Join-Path $target 'RustDesk.exe'
-if ((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -ne '1.5.5+73') { throw 'Expected RustDesk 1.5.5+73' }
+if ((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -ne $base.version) { throw "Install the matching official RustDesk $($base.version) first" }
+$notifier = Join-Path $target 'Check-PrivateUpdate.ps1'
+if (Test-Path -LiteralPath $notifier) { $original['Check-PrivateUpdate.ps1'] = (Get-FileHash $notifier).Hash }
 $manifest = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'SHA256.json') | ConvertFrom-Json
 function Assert-FileHash($File,$Expected) {
     if (!$Expected -or (Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash -ne $Expected) { throw "Hash mismatch: $File" }
@@ -37,7 +44,7 @@ foreach ($name in $names) {
     if ($original.ContainsKey($name)) { Assert-FileHash (Join-Path $target $name) $original[$name] }
     elseif (Test-Path -LiteralPath (Join-Path $target $name)) { throw "Already installed: $name" }
 }
-$backup = Join-Path $target ('backup-1.5.5-' + (Get-Date -Format yyyyMMdd-HHmmss))
+$backup = Join-Path $target ('backup-private-' + (Get-Date -Format yyyyMMdd-HHmmss))
 New-Item -ItemType Directory -Path $backup | Out-Null
 foreach ($name in $original.Keys) {
     Copy-Item -LiteralPath (Join-Path $target $name) -Destination $backup
@@ -51,7 +58,7 @@ try {
         Assert-FileHash (Join-Path $target $name) $manifest.$name
     }
     if ($running) { Start-RustDeskAfterUpdate }
-    "Installed v1.5.5-win.2. Backup $backup"
+    "Installed $($base.release). Backup $backup"
 } catch {
     $failure = $_
     Stop-RustDeskForUpdate
@@ -60,5 +67,9 @@ try {
         Assert-FileHash (Join-Path $target $name) $original[$name]
     }
     if ($running) { Start-RustDeskAfterUpdate }
+    if (!$original.ContainsKey('Check-PrivateUpdate.ps1') -and (Test-Path -LiteralPath $notifier)) {
+        Assert-FileHash $notifier $manifest.'Check-PrivateUpdate.ps1'
+        Remove-Item -LiteralPath $notifier
+    }
     throw $failure
 }

@@ -1,4 +1,4 @@
-name: Private Windows releases
+name: Windows privacy releases
 on:
   schedule:
     - cron: '23 22 * * *'
@@ -133,6 +133,8 @@ jobs:
       - uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce
       - name: Build black-screen overlay
         working-directory: overlay
+        env:
+          _LINK_: /PDBALTPATH:%_PDB%
         run: msbuild WindowInjection/WindowInjection.vcxproj /p:Configuration=Release /p:Platform=x64 /p:TargetVersion=Windows10
       - uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0
         with:
@@ -151,6 +153,14 @@ jobs:
         run: |
           & "$env:VCPKG_ROOT/vcpkg.exe" install --triplet x64-windows-static --x-install-root="$env:VCPKG_ROOT/installed"
           if ($LASTEXITCODE) { throw 'vcpkg failed' }
+          $env:CARGO_HOME = 'C:\rd-cargo'
+          $env:CARGO_ENCODED_RUSTFLAGS = @(
+            '-Ctarget-feature=+crt-static'
+            "--remap-path-prefix=$env:CARGO_HOME=/build/cargo"
+            "--remap-path-prefix=$env:USERPROFILE=/build/home"
+            "--remap-path-prefix=$env:GITHUB_WORKSPACE=/build/workspace"
+            "--remap-path-prefix=$env:RUNNER_TEMP=/build/temp"
+          ) -join [char]31
           cargo build --release --locked --lib --features flutter,hwcodec,vram
           if ($LASTEXITCODE) { throw 'Build failed' }
           cargo test --release --locked --lib --features flutter,hwcodec,vram -- privacy_mode:: virtual_display_manager:: --test-threads=1 | Tee-Object tests.log
@@ -183,7 +193,7 @@ jobs:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
           name: tested
-      - name: Publish only to this private repository
+      - name: Publish only to this public repository
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.watch.outputs.version }}
@@ -191,7 +201,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$GITHUB_REPOSITORY" = Shihuang259127/rustdesk-windows
-          test "$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)" = true
+          test "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" = public
           test "$(gh api repos/rustdesk/rustdesk/releases/latest --jq .tag_name)" = "$VERSION"
           test "$(gh api "repos/rustdesk/rustdesk/commits/$VERSION" --jq .sha)" = "$UPSTREAM"
           zip="rustdesk-$VERSION-win.1.zip"

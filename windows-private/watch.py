@@ -9,9 +9,9 @@ def api(path):
     return json.loads(subprocess.check_output(["gh", "api", path], text=True, encoding="utf8"))
 
 
-def select(upstream, private):
+def select(upstream, custom):
     version = upstream["tag_name"]
-    old = re.fullmatch(r"v(\d+\.\d+\.\d+)-win\.\d+", private["tag_name"])
+    old = re.fullmatch(r"v(\d+\.\d+\.\d+)-win\.\d+", custom["tag_name"])
     if not old or not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise ValueError("Unexpected tag format")
     if upstream["draft"] or upstream["prerelease"]:
@@ -22,13 +22,13 @@ def select(upstream, private):
 
 def main():
     repo = os.environ["GITHUB_REPOSITORY"]
-    if repo != "Shihuang259127/rustdesk-windows" or not api(f"repos/{repo}")["private"]:
-        raise RuntimeError("Private target required")
+    if repo != "Shihuang259127/rustdesk-windows" or api(f"repos/{repo}")["visibility"] != "public":
+        raise RuntimeError("Public target required")
     official = "repos/rustdesk/rustdesk"
     release = api(f"{official}/releases/latest")
-    private = api(f"repos/{repo}/releases/latest")
-    version, newer = select(release, private)
-    print(f"Official {version}, private {private['tag_name']}, newer={newer}")
+    custom = api(f"repos/{repo}/releases/latest")
+    version, newer = select(release, custom)
+    print(f"Official {version}, custom {custom['tag_name']}, newer={newer}")
     manual = os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
     if newer and not manual:
         runs = api(f"repos/{repo}/actions/workflows/private-windows.yml/runs?status=failure&per_page=5")
