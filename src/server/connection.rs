@@ -412,10 +412,7 @@ pub struct Connection<'a> {
     privacy_mode: bool,
     // Dropping the receiver cancels the pending activation.
     #[cfg(windows)]
-    privacy_preparation: Option<(
-        String,
-        hbb_common::tokio::sync::oneshot::Receiver<ResultType<Option<u32>>>,
-    )>,
+    privacy_preparation: Option<(String, privacy_mode::PrivacyPreparation)>,
     control_permissions: Option<ControlPermissions>,
     last_test_delay: Option<Instant>,
     network_delay: u32,
@@ -794,6 +791,11 @@ impl Connection<'_> {
 
         let mut manual_disconnect = false;
         loop {
+            #[cfg(windows)]
+            let privacy_ready =
+                privacy_mode::wait_for_privacy_preparation(&mut conn.privacy_preparation);
+            #[cfg(not(windows))]
+            let privacy_ready = std::future::pending::<()>();
             tokio::select! {
                 // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
 
@@ -1250,14 +1252,17 @@ impl Connection<'_> {
                         _ => {}
                     }
                 }
+                // Await the receiver by reference so competing input/video events
+                // do not cancel it. A completed preparation wakes us immediately.
+                _prepared = privacy_ready => {
+                    #[cfg(windows)]
+                    if let Some((key, _)) = conn.privacy_preparation.take() {
+                        conn.finish_turn_on_privacy(key, _prepared).await;
+                    }
+                }
                 _ = second_timer.tick() => {
                     #[cfg(windows)]
                     conn.portable_check();
-                    #[cfg(windows)]
-                    if let Some((impl_key, _)) = conn.privacy_preparation.as_ref() {
-                        let impl_key = impl_key.clone();
-                        conn.turn_on_privacy(impl_key).await;
-                    }
                     raii::AuthedConnID::check_wake_lock_on_setting_changed();
                     if let Some((instant, minute)) = conn.auto_disconnect_timer.as_ref() {
                         if instant.elapsed().as_secs() > minute * 60 {
@@ -5334,40 +5339,40 @@ impl Connection<'_> {
         }
     }
 
-    // Return while pending instead of awaiting here: the connection must keep
-    // processing remote input and video while its timer polls for completion.
-    #[cfg(windows)]
-    fn poll_privacy_preparation(
-        &mut self,
-        impl_key: &str,
-    ) -> ResultType<std::task::Poll<Option<u32>>> {
-        use hbb_common::tokio::sync::oneshot::error::TryRecvError;
-        use std::task::Poll;
-        if matches!(&self.privacy_preparation, Some((key, _)) if key != impl_key) {
+    async fn turn_on_privacy(&mut self, impl_key: String) {
+        #[cfg(windows)]
+        let result = if self.is_authed_remote_conn() && self.privacy_mode {
+            if matches!(&self.privacy_preparation, Some((key, _)) if key == &impl_key) {
+                return;
+            }
             self.privacy_preparation = None;
-        }
-        if let Some((_, receiver)) = self.privacy_preparation.as_mut() {
-            let result = match receiver.try_recv() {
-                Ok(result) => result,
-                Err(TryRecvError::Empty) => return Ok(Poll::Pending),
-                Err(error) => Err(error.into()),
-            };
-            self.privacy_preparation = None;
-            return result.map(Poll::Ready);
-        }
-        self.privacy_preparation = privacy_mode::prepare_virtual_display(impl_key, self.inner.id)?
-            .map(|receiver| (impl_key.to_owned(), receiver));
-        Ok(if self.privacy_preparation.is_some() {
-            Poll::Pending
+            match privacy_mode::prepare_virtual_display(&impl_key, self.inner.id) {
+                Ok(Some(receiver)) => {
+                    self.privacy_preparation = Some((impl_key, receiver));
+                    return;
+                }
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
+            }
         } else {
-            Poll::Ready(None)
-        })
+            self.privacy_preparation = None;
+            Ok(None)
+        };
+        self.finish_turn_on_privacy(
+            impl_key,
+            #[cfg(windows)]
+            result,
+        )
+        .await;
     }
 
-    async fn turn_on_privacy(&mut self, impl_key: String) {
+    async fn finish_turn_on_privacy(
+        &mut self,
+        impl_key: String,
+        #[cfg(windows)] result: ResultType<Option<privacy_mode::PreparedMonitor>>,
+    ) {
+        // Authorization can change while the driver is being prepared.
         if !self.is_authed_remote_conn() || !self.privacy_mode {
-            #[cfg(windows)]
-            self.privacy_preparation.take();
             let msg_out = crate::common::make_privacy_mode_msg(
                 back_notification::PrivacyModeState::PrvOnFailedDenied,
                 impl_key,
@@ -5377,9 +5382,8 @@ impl Connection<'_> {
         }
 
         #[cfg(windows)]
-        let prepared_display = match self.poll_privacy_preparation(&impl_key) {
-            Ok(std::task::Poll::Pending) => return,
-            Ok(std::task::Poll::Ready(display)) => display,
+        let prepared_display = match result {
+            Ok(display) => display,
             Err(error) => {
                 const LOG_INTERVAL: Duration = Duration::from_secs(1);
                 hbb_common::throttled_log!(

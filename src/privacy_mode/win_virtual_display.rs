@@ -6,7 +6,6 @@ use hbb_common::{
 use std::{
     io::Error,
     ops::{Deref, DerefMut},
-    thread,
     time::Duration,
 };
 use virtual_display::MonitorMode;
@@ -149,6 +148,7 @@ pub struct PrivacyModeImpl {
     displays: Vec<Display>,
     virtual_displays: Vec<Display>,
     virtual_displays_added: Vec<u32>,
+    prepared_monitor: Option<super::PreparedMonitor>,
 }
 
 struct TurnOnGuard<'a> {
@@ -188,6 +188,7 @@ impl PrivacyModeImpl {
             displays: Vec::new(),
             virtual_displays: Vec::new(),
             virtual_displays_added: Vec::new(),
+            prepared_monitor: None,
         }
     }
 
@@ -435,37 +436,23 @@ impl PrivacyModeImpl {
         }]
     }
 
-    // This function will wait at most 6 seconds for the virtual displays to be ready.
-    // It's ok to wait, because:
-    // 1. A new thread is created to handle the async privacy mode.
-    // 2. The user is usually not in a hurry to turn on the privacy mode.
-    pub fn ensure_virtual_display(&mut self, is_async_mode: bool) -> ResultType<()> {
-        if self.virtual_displays.is_empty() {
-            let displays =
-                virtual_display_manager::plug_in_peer_request(vec![Self::default_display_modes()])?;
-            if is_async_mode {
-                thread::sleep(Duration::from_secs(1));
-            }
-            self.set_displays();
-            // No physical displays, no need to use the privacy mode.
-            if self.displays.is_empty() {
-                virtual_display_manager::plug_out_monitor_indices(&displays, false, false)?;
-                bail!(NO_PHYSICAL_DISPLAYS);
-            }
-
-            if is_async_mode {
-                let now = std::time::Instant::now();
-                while self.virtual_displays.is_empty()
-                    && now.elapsed() < Duration::from_millis(5000)
-                {
-                    thread::sleep(Duration::from_millis(500));
-                    self.set_displays();
-                }
-            }
-
-            self.virtual_displays_added.extend(displays);
+    fn ensure_virtual_display(&mut self) -> ResultType<()> {
+        if !self.virtual_displays.is_empty() {
+            return Ok(());
         }
-
+        // Amyuni is prepared before the switch. A stale enumeration must not
+        // cause a second driver request under the global privacy-mode lock.
+        if virtual_display_manager::is_amyuni_idd() {
+            bail!("Prepared virtual display is no longer active.");
+        }
+        let displays =
+            virtual_display_manager::plug_in_peer_request(vec![Self::default_display_modes()])?;
+        self.set_displays();
+        if self.displays.is_empty() {
+            virtual_display_manager::plug_out_monitor_indices(&displays, false, false)?;
+            bail!(NO_PHYSICAL_DISPLAYS);
+        }
+        self.virtual_displays_added.extend(displays);
         Ok(())
     }
 
@@ -506,15 +493,18 @@ impl PrivacyModeImpl {
     }
 
     fn restore(&mut self) {
-        Self::restore_displays(&self.displays);
-        Self::restore_displays(&self.virtual_displays);
-        allow_err!(Self::commit_change_display(0));
+        if !self.displays.is_empty() || !self.virtual_displays.is_empty() {
+            Self::restore_displays(&self.displays);
+            Self::restore_displays(&self.virtual_displays);
+            allow_err!(Self::commit_change_display(0));
+        }
         self.displays.clear();
         self.virtual_displays.clear();
-        let is_virtual_display_added = self.virtual_displays_added.len() > 0;
-        if is_virtual_display_added {
+        if let Some(monitor) = self.prepared_monitor.take() {
+            allow_err!(monitor.release());
+        } else if !self.virtual_displays_added.is_empty() {
             self.restore_plug_out_monitor();
-        } else {
+        } else if !virtual_display_manager::is_amyuni_idd() {
             // https://github.com/rustdesk/rustdesk/pull/12114#issuecomment-2983054370
             // No virtual displays added, we need to change the display combination to force the display settings to be reloaded.
             // This function changes the user behavior of the virtual displays.
@@ -549,9 +539,11 @@ impl PrivacyModeImpl {
 }
 
 impl PrivacyMode for PrivacyModeImpl {
-    fn add_prepared_virtual_display(&mut self, index: u32) -> ResultType<()> {
-        // Preparation created this monitor before ensure_virtual_display could record it.
-        self.virtual_displays_added.push(index);
+    fn add_prepared_virtual_display(&mut self, monitor: super::PreparedMonitor) -> ResultType<()> {
+        if self.prepared_monitor.is_some() {
+            bail!("Privacy monitor already prepared.");
+        }
+        self.prepared_monitor = Some(monitor);
         Ok(())
     }
 
@@ -576,19 +568,15 @@ impl PrivacyMode for PrivacyModeImpl {
             log::debug!("Privacy mode of conn {} is already on", conn_id);
             return Ok(true);
         }
-        self.set_displays();
-        if self.displays.is_empty() {
-            log::debug!("{}", NO_PHYSICAL_DISPLAYS);
-            bail!(NO_PHYSICAL_DISPLAYS);
-        }
-
-        let is_async_mode = self.is_async_privacy_mode();
         let mut guard = TurnOnGuard {
             privacy_mode: self,
             succeeded: false,
         };
-
-        guard.ensure_virtual_display(is_async_mode)?;
+        guard.set_displays();
+        if guard.displays.is_empty() {
+            bail!(NO_PHYSICAL_DISPLAYS);
+        }
+        guard.ensure_virtual_display()?;
         if guard.virtual_displays.is_empty() {
             log::debug!("No virtual displays");
             bail!("No virtual displays.");
@@ -598,19 +586,25 @@ impl PrivacyMode for PrivacyModeImpl {
         let primary_display_name = guard.set_primary_display()?;
         guard.disable_physical_displays()?;
         Self::commit_change_display(CDS_RESET)?;
-        // Explicitly set the resolution(virtual display) to 1920x1080.
-        allow_err!(crate::platform::change_resolution(
-            &primary_display_name,
-            1920,
-            1080
-        ));
+        // Avoid another display reset and capture restart at the default resolution.
+        let mode = &guard.virtual_displays[0].dm;
+        if (mode.dmPelsWidth, mode.dmPelsHeight) != (1920, 1080) {
+            allow_err!(crate::platform::change_resolution(
+                &primary_display_name,
+                1920,
+                1080
+            ));
+        }
         let reg_connectivity_2 = reg_display_settings::read_reg_connectivity()?;
 
         let registry =
             reg_display_settings::diff_recent_connectivity(reg_connectivity_1, reg_connectivity_2);
         // Amyuni reports index zero for every monitor. Only a sole display can be identified here.
         let added_display = (virtual_display_manager::is_amyuni_idd()
-            && !guard.virtual_displays_added.is_empty()
+            && guard
+                .prepared_monitor
+                .as_ref()
+                .is_some_and(|m| m.was_created())
             && guard.virtual_displays.len() == 1)
             .then_some(primary_display_name.as_str());
         let reg_recovery = display_recovery_value(registry, added_display)?;
@@ -623,7 +617,15 @@ impl PrivacyMode for PrivacyModeImpl {
             reset_config_reg_connectivity();
         };
 
-        check_current_displays()?;
+        // GDI can briefly report the previous topology after CDS_RESET. Only
+        // acknowledge protection once the physical outputs are actually inactive.
+        let start = std::time::Instant::now();
+        while let Err(error) = check_current_displays() {
+            if start.elapsed() >= Duration::from_millis(300) {
+                return Err(error);
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
 
         // OpenInputDesktop and block the others' input ?
         guard.conn_id = conn_id;
@@ -640,7 +642,8 @@ impl PrivacyMode for PrivacyModeImpl {
         state: Option<PrivacyModeState>,
     ) -> ResultType<()> {
         self.check_off_conn_id(conn_id)?;
-        super::win_input::unhook()?;
+        // Even if the input hook thread is gone, restore the physical desktop.
+        let unhook = super::win_input::unhook();
         let _tmp_ignore_changed_holder = crate::display_service::temp_ignore_displays_changed();
         self.restore();
         // We need to force restore the registry connectivity.
@@ -659,7 +662,7 @@ impl PrivacyMode for PrivacyModeImpl {
             self.conn_id = INVALID_PRIVACY_MODE_CONN_ID.to_owned();
         }
 
-        Ok(())
+        unhook
     }
 
     #[inline]

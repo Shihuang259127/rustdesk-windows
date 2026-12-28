@@ -60,11 +60,300 @@ index b017dd1..f5d47c3 100644
  // No need to check `danger_accept_invalid_cert` for now.
  // Because the url is always `https://api.rustdesk.com/version/latest`.
  #[tokio::main(flavor = "current_thread")]
+diff --git a/src/privacy_mode/win_virtual_display.rs b/src/privacy_mode/win_virtual_display.rs
+index d23c4c6..b27d6c7 100644
+--- a/src/privacy_mode/win_virtual_display.rs
++++ b/src/privacy_mode/win_virtual_display.rs
+@@ -6,7 +6,6 @@ use hbb_common::{
+ use std::{
+     io::Error,
+     ops::{Deref, DerefMut},
+-    thread,
+     time::Duration,
+ };
+ use virtual_display::MonitorMode;
+@@ -149,6 +148,7 @@ pub struct PrivacyModeImpl {
+     displays: Vec<Display>,
+     virtual_displays: Vec<Display>,
+     virtual_displays_added: Vec<u32>,
++    prepared_monitor: Option<super::PreparedMonitor>,
+ }
+ 
+ struct TurnOnGuard<'a> {
+@@ -188,6 +188,7 @@ impl PrivacyModeImpl {
+             displays: Vec::new(),
+             virtual_displays: Vec::new(),
+             virtual_displays_added: Vec::new(),
++            prepared_monitor: None,
+         }
+     }
+ 
+@@ -435,37 +436,23 @@ impl PrivacyModeImpl {
+         }]
+     }
+ 
+-    // This function will wait at most 6 seconds for the virtual displays to be ready.
+-    // It's ok to wait, because:
+-    // 1. A new thread is created to handle the async privacy mode.
+-    // 2. The user is usually not in a hurry to turn on the privacy mode.
+-    pub fn ensure_virtual_display(&mut self, is_async_mode: bool) -> ResultType<()> {
+-        if self.virtual_displays.is_empty() {
+-            let displays =
+-                virtual_display_manager::plug_in_peer_request(vec![Self::default_display_modes()])?;
+-            if is_async_mode {
+-                thread::sleep(Duration::from_secs(1));
+-            }
+-            self.set_displays();
+-            // No physical displays, no need to use the privacy mode.
+-            if self.displays.is_empty() {
+-                virtual_display_manager::plug_out_monitor_indices(&displays, false, false)?;
+-                bail!(NO_PHYSICAL_DISPLAYS);
+-            }
+-
+-            if is_async_mode {
+-                let now = std::time::Instant::now();
+-                while self.virtual_displays.is_empty()
+-                    && now.elapsed() < Duration::from_millis(5000)
+-                {
+-                    thread::sleep(Duration::from_millis(500));
+-                    self.set_displays();
+-                }
+-            }
+-
+-            self.virtual_displays_added.extend(displays);
++    fn ensure_virtual_display(&mut self) -> ResultType<()> {
++        if !self.virtual_displays.is_empty() {
++            return Ok(());
+         }
+-
++        // Amyuni is prepared before the switch. A stale enumeration must not
++        // cause a second driver request under the global privacy-mode lock.
++        if virtual_display_manager::is_amyuni_idd() {
++            bail!("Prepared virtual display is no longer active.");
++        }
++        let displays =
++            virtual_display_manager::plug_in_peer_request(vec![Self::default_display_modes()])?;
++        self.set_displays();
++        if self.displays.is_empty() {
++            virtual_display_manager::plug_out_monitor_indices(&displays, false, false)?;
++            bail!(NO_PHYSICAL_DISPLAYS);
++        }
++        self.virtual_displays_added.extend(displays);
+         Ok(())
+     }
+ 
+@@ -506,15 +493,18 @@ impl PrivacyModeImpl {
+     }
+ 
+     fn restore(&mut self) {
+-        Self::restore_displays(&self.displays);
+-        Self::restore_displays(&self.virtual_displays);
+-        allow_err!(Self::commit_change_display(0));
++        if !self.displays.is_empty() || !self.virtual_displays.is_empty() {
++            Self::restore_displays(&self.displays);
++            Self::restore_displays(&self.virtual_displays);
++            allow_err!(Self::commit_change_display(0));
++        }
+         self.displays.clear();
+         self.virtual_displays.clear();
+-        let is_virtual_display_added = self.virtual_displays_added.len() > 0;
+-        if is_virtual_display_added {
++        if let Some(monitor) = self.prepared_monitor.take() {
++            allow_err!(monitor.release());
++        } else if !self.virtual_displays_added.is_empty() {
+             self.restore_plug_out_monitor();
+-        } else {
++        } else if !virtual_display_manager::is_amyuni_idd() {
+             // https://github.com/rustdesk/rustdesk/pull/12114#issuecomment-2983054370
+             // No virtual displays added, we need to change the display combination to force the display settings to be reloaded.
+             // This function changes the user behavior of the virtual displays.
+@@ -549,9 +539,11 @@ impl PrivacyModeImpl {
+ }
+ 
+ impl PrivacyMode for PrivacyModeImpl {
+-    fn add_prepared_virtual_display(&mut self, index: u32) -> ResultType<()> {
+-        // Preparation created this monitor before ensure_virtual_display could record it.
+-        self.virtual_displays_added.push(index);
++    fn add_prepared_virtual_display(&mut self, monitor: super::PreparedMonitor) -> ResultType<()> {
++        if self.prepared_monitor.is_some() {
++            bail!("Privacy monitor already prepared.");
++        }
++        self.prepared_monitor = Some(monitor);
+         Ok(())
+     }
+ 
+@@ -576,19 +568,15 @@ impl PrivacyMode for PrivacyModeImpl {
+             log::debug!("Privacy mode of conn {} is already on", conn_id);
+             return Ok(true);
+         }
+-        self.set_displays();
+-        if self.displays.is_empty() {
+-            log::debug!("{}", NO_PHYSICAL_DISPLAYS);
+-            bail!(NO_PHYSICAL_DISPLAYS);
+-        }
+-
+-        let is_async_mode = self.is_async_privacy_mode();
+         let mut guard = TurnOnGuard {
+             privacy_mode: self,
+             succeeded: false,
+         };
+-
+-        guard.ensure_virtual_display(is_async_mode)?;
++        guard.set_displays();
++        if guard.displays.is_empty() {
++            bail!(NO_PHYSICAL_DISPLAYS);
++        }
++        guard.ensure_virtual_display()?;
+         if guard.virtual_displays.is_empty() {
+             log::debug!("No virtual displays");
+             bail!("No virtual displays.");
+@@ -598,19 +586,25 @@ impl PrivacyMode for PrivacyModeImpl {
+         let primary_display_name = guard.set_primary_display()?;
+         guard.disable_physical_displays()?;
+         Self::commit_change_display(CDS_RESET)?;
+-        // Explicitly set the resolution(virtual display) to 1920x1080.
+-        allow_err!(crate::platform::change_resolution(
+-            &primary_display_name,
+-            1920,
+-            1080
+-        ));
++        // Avoid another display reset and capture restart at the default resolution.
++        let mode = &guard.virtual_displays[0].dm;
++        if (mode.dmPelsWidth, mode.dmPelsHeight) != (1920, 1080) {
++            allow_err!(crate::platform::change_resolution(
++                &primary_display_name,
++                1920,
++                1080
++            ));
++        }
+         let reg_connectivity_2 = reg_display_settings::read_reg_connectivity()?;
+ 
+         let registry =
+             reg_display_settings::diff_recent_connectivity(reg_connectivity_1, reg_connectivity_2);
+         // Amyuni reports index zero for every monitor. Only a sole display can be identified here.
+         let added_display = (virtual_display_manager::is_amyuni_idd()
+-            && !guard.virtual_displays_added.is_empty()
++            && guard
++                .prepared_monitor
++                .as_ref()
++                .is_some_and(|m| m.was_created())
+             && guard.virtual_displays.len() == 1)
+             .then_some(primary_display_name.as_str());
+         let reg_recovery = display_recovery_value(registry, added_display)?;
+@@ -623,7 +617,15 @@ impl PrivacyMode for PrivacyModeImpl {
+             reset_config_reg_connectivity();
+         };
+ 
+-        check_current_displays()?;
++        // GDI can briefly report the previous topology after CDS_RESET. Only
++        // acknowledge protection once the physical outputs are actually inactive.
++        let start = std::time::Instant::now();
++        while let Err(error) = check_current_displays() {
++            if start.elapsed() >= Duration::from_millis(300) {
++                return Err(error);
++            }
++            std::thread::sleep(Duration::from_millis(30));
++        }
+ 
+         // OpenInputDesktop and block the others' input ?
+         guard.conn_id = conn_id;
+@@ -640,7 +642,8 @@ impl PrivacyMode for PrivacyModeImpl {
+         state: Option<PrivacyModeState>,
+     ) -> ResultType<()> {
+         self.check_off_conn_id(conn_id)?;
+-        super::win_input::unhook()?;
++        // Even if the input hook thread is gone, restore the physical desktop.
++        let unhook = super::win_input::unhook();
+         let _tmp_ignore_changed_holder = crate::display_service::temp_ignore_displays_changed();
+         self.restore();
+         // We need to force restore the registry connectivity.
+@@ -659,7 +662,7 @@ impl PrivacyMode for PrivacyModeImpl {
+             self.conn_id = INVALID_PRIVACY_MODE_CONN_ID.to_owned();
+         }
+ 
+-        Ok(())
++        unhook
+     }
+ 
+     #[inline]
 diff --git a/src/privacy_mode.rs b/src/privacy_mode.rs
-index 2daf63f..804ad94 100644
+index 2daf63f..7db55d1 100644
 --- a/src/privacy_mode.rs
 +++ b/src/privacy_mode.rs
-@@ -307,20 +307,90 @@ async fn turn_on_privacy_async(
+@@ -29,7 +29,11 @@ pub mod macos;
+ #[cfg(windows)]
+ mod win_virtual_display;
+ #[cfg(windows)]
++pub use crate::virtual_display_manager::amyuni_idd::PreparedMonitor;
++#[cfg(windows)]
+ pub use win_virtual_display::{check_privacy_mode, restore_reg_connectivity};
++#[cfg(windows)]
++pub type PrivacyPreparation = oneshot::Receiver<ResultType<Option<PreparedMonitor>>>;
+ 
+ pub const INVALID_PRIVACY_MODE_CONN_ID: i32 = 0;
+ pub const OCCUPIED: &'static str = "Privacy occupied by another one.";
+@@ -64,7 +68,7 @@ pub trait PrivacyMode: Sync + Send {
+     fn get_impl_key(&self) -> &str;
+ 
+     #[cfg(windows)]
+-    fn add_prepared_virtual_display(&mut self, _index: u32) -> ResultType<()> {
++    fn add_prepared_virtual_display(&mut self, _monitor: PreparedMonitor) -> ResultType<()> {
+         bail!(
+             "Prepared virtual displays are unsupported for {}",
+             self.get_impl_key()
+@@ -221,17 +225,30 @@ fn get_supported_impl(impl_key: &str) -> String {
+     cur_impl
+ }
+ 
++#[cfg(windows)]
++pub async fn wait_for_privacy_preparation(
++    pending: &mut Option<(String, PrivacyPreparation)>,
++) -> ResultType<Option<PreparedMonitor>> {
++    match pending.as_mut() {
++        Some((_, receiver)) => receiver.await?,
++        None => std::future::pending().await,
++    }
++}
++
+ #[cfg(windows)]
+ pub fn prepare_virtual_display(
+     impl_key: &str,
+     conn_id: i32,
+-) -> ResultType<Option<oneshot::Receiver<ResultType<Option<u32>>>>> {
++) -> ResultType<Option<PrivacyPreparation>> {
+     const LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+     if get_supported_impl(impl_key) != PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
+         || !crate::virtual_display_manager::is_amyuni_idd()
+         || !crate::virtual_display_manager::is_virtual_display_supported()
+-        || get_privacy_mode_conn_id()
+-            .is_some_and(|owner| owner != INVALID_PRIVACY_MODE_CONN_ID && owner != conn_id)
++        || get_privacy_mode_conn_id().is_some_and(|owner| {
++            owner != INVALID_PRIVACY_MODE_CONN_ID
++                && (owner != conn_id
++                    || is_current_privacy_mode_impl(PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY))
++        })
+     {
+         return Ok(None);
+     }
+@@ -258,7 +275,7 @@ pub fn prepare_virtual_display(
+ pub async fn turn_on_privacy(
+     impl_key: &str,
+     conn_id: i32,
+-    #[cfg(windows)] prepared_display: Option<u32>,
++    #[cfg(windows)] prepared_display: Option<PreparedMonitor>,
+ ) -> Option<ResultType<bool>> {
+     #[cfg(windows)]
+     if get_supported_impl(impl_key) == PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
+@@ -297,7 +314,7 @@ fn is_async_privacy_mode() -> bool {
+ async fn turn_on_privacy_async(
+     impl_key: String,
+     conn_id: i32,
+-    #[cfg(windows)] prepared_display: Option<u32>,
++    #[cfg(windows)] prepared_display: Option<PreparedMonitor>,
+ ) -> Option<ResultType<bool>> {
+     let (tx, rx) = oneshot::channel();
+     std::thread::spawn(move || {
+@@ -307,24 +324,117 @@ async fn turn_on_privacy_async(
              #[cfg(windows)]
              prepared_display,
          );
@@ -134,6 +423,29 @@ index 2daf63f..804ad94 100644
 +    }
 +
 +    #[tokio::test(start_paused = true)]
++    async fn preparation_survives_other_events_and_wakes_without_a_timer_tick() {
++        let (tx, rx) = oneshot::channel();
++        let mut pending = Some(("mode2".to_owned(), rx));
++        let start = tokio::time::Instant::now();
++        tokio::select! {
++            biased;
++            _ = wait_for_privacy_preparation(&mut pending) => panic!("not ready"),
++            _ = std::future::ready(()) => {}
++        }
++        assert!(tx.send(Ok(None)).is_ok());
++        assert!(wait_for_privacy_preparation(&mut pending)
++            .await
++            .unwrap()
++            .is_none());
++        assert_eq!(start.elapsed(), std::time::Duration::ZERO);
++
++        let (tx, rx) = oneshot::channel();
++        pending = Some(("mode2".to_owned(), rx));
++        drop(tx);
++        assert!(wait_for_privacy_preparation(&mut pending).await.is_err());
++    }
++
++    #[tokio::test(start_paused = true)]
 +    async fn slow_display_switch_returns_its_result_instead_of_a_premature_timeout() {
 +        let (entered, ready) = mpsc::channel();
 +        let (finish, wait) = mpsc::channel();
@@ -164,73 +476,346 @@ index 2daf63f..804ad94 100644
  fn turn_on_privacy_sync(
      impl_key: &str,
      conn_id: i32,
+-    #[cfg(windows)] prepared_display: Option<u32>,
++    #[cfg(windows)] prepared_display: Option<PreparedMonitor>,
+ ) -> Option<ResultType<bool>> {
+     // Check if privacy mode is already on or occupied by another one
+     let mut privacy_mode_lock = PRIVACY_MODE.lock().unwrap();
+@@ -368,8 +478,8 @@ fn turn_on_privacy_sync(
+ 
+     let privacy_mode = privacy_mode_lock.as_mut()?;
+     #[cfg(windows)]
+-    if let Some(index) = prepared_display {
+-        if let Err(error) = privacy_mode.add_prepared_virtual_display(index) {
++    if let Some(monitor) = prepared_display {
++        if let Err(error) = privacy_mode.add_prepared_virtual_display(monitor) {
+             return Some(Err(error));
+         }
+     }
+diff --git a/src/server/connection.rs b/src/server/connection.rs
+index d095d01..b38e208 100644
+--- a/src/server/connection.rs
++++ b/src/server/connection.rs
+@@ -412,10 +412,7 @@ pub struct Connection<'a> {
+     privacy_mode: bool,
+     // Dropping the receiver cancels the pending activation.
+     #[cfg(windows)]
+-    privacy_preparation: Option<(
+-        String,
+-        hbb_common::tokio::sync::oneshot::Receiver<ResultType<Option<u32>>>,
+-    )>,
++    privacy_preparation: Option<(String, privacy_mode::PrivacyPreparation)>,
+     control_permissions: Option<ControlPermissions>,
+     last_test_delay: Option<Instant>,
+     network_delay: u32,
+@@ -794,6 +791,11 @@ impl Connection<'_> {
+ 
+         let mut manual_disconnect = false;
+         loop {
++            #[cfg(windows)]
++            let privacy_ready =
++                privacy_mode::wait_for_privacy_preparation(&mut conn.privacy_preparation);
++            #[cfg(not(windows))]
++            let privacy_ready = std::future::pending::<()>();
+             tokio::select! {
+                 // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
+ 
+@@ -1250,14 +1252,17 @@ impl Connection<'_> {
+                         _ => {}
+                     }
+                 }
++                // Await the receiver by reference so competing input/video events
++                // do not cancel it. A completed preparation wakes us immediately.
++                _prepared = privacy_ready => {
++                    #[cfg(windows)]
++                    if let Some((key, _)) = conn.privacy_preparation.take() {
++                        conn.finish_turn_on_privacy(key, _prepared).await;
++                    }
++                }
+                 _ = second_timer.tick() => {
+                     #[cfg(windows)]
+                     conn.portable_check();
+-                    #[cfg(windows)]
+-                    if let Some((impl_key, _)) = conn.privacy_preparation.as_ref() {
+-                        let impl_key = impl_key.clone();
+-                        conn.turn_on_privacy(impl_key).await;
+-                    }
+                     raii::AuthedConnID::check_wake_lock_on_setting_changed();
+                     if let Some((instant, minute)) = conn.auto_disconnect_timer.as_ref() {
+                         if instant.elapsed().as_secs() > minute * 60 {
+@@ -5334,40 +5339,40 @@ impl Connection<'_> {
+         }
+     }
+ 
+-    // Return while pending instead of awaiting here: the connection must keep
+-    // processing remote input and video while its timer polls for completion.
+-    #[cfg(windows)]
+-    fn poll_privacy_preparation(
+-        &mut self,
+-        impl_key: &str,
+-    ) -> ResultType<std::task::Poll<Option<u32>>> {
+-        use hbb_common::tokio::sync::oneshot::error::TryRecvError;
+-        use std::task::Poll;
+-        if matches!(&self.privacy_preparation, Some((key, _)) if key != impl_key) {
+-            self.privacy_preparation = None;
+-        }
+-        if let Some((_, receiver)) = self.privacy_preparation.as_mut() {
+-            let result = match receiver.try_recv() {
+-                Ok(result) => result,
+-                Err(TryRecvError::Empty) => return Ok(Poll::Pending),
+-                Err(error) => Err(error.into()),
+-            };
++    async fn turn_on_privacy(&mut self, impl_key: String) {
++        #[cfg(windows)]
++        let result = if self.is_authed_remote_conn() && self.privacy_mode {
++            if matches!(&self.privacy_preparation, Some((key, _)) if key == &impl_key) {
++                return;
++            }
+             self.privacy_preparation = None;
+-            return result.map(Poll::Ready);
+-        }
+-        self.privacy_preparation = privacy_mode::prepare_virtual_display(impl_key, self.inner.id)?
+-            .map(|receiver| (impl_key.to_owned(), receiver));
+-        Ok(if self.privacy_preparation.is_some() {
+-            Poll::Pending
++            match privacy_mode::prepare_virtual_display(&impl_key, self.inner.id) {
++                Ok(Some(receiver)) => {
++                    self.privacy_preparation = Some((impl_key, receiver));
++                    return;
++                }
++                Ok(None) => Ok(None),
++                Err(error) => Err(error),
++            }
+         } else {
+-            Poll::Ready(None)
+-        })
++            self.privacy_preparation = None;
++            Ok(None)
++        };
++        self.finish_turn_on_privacy(
++            impl_key,
++            #[cfg(windows)]
++            result,
++        )
++        .await;
+     }
+ 
+-    async fn turn_on_privacy(&mut self, impl_key: String) {
++    async fn finish_turn_on_privacy(
++        &mut self,
++        impl_key: String,
++        #[cfg(windows)] result: ResultType<Option<privacy_mode::PreparedMonitor>>,
++    ) {
++        // Authorization can change while the driver is being prepared.
+         if !self.is_authed_remote_conn() || !self.privacy_mode {
+-            #[cfg(windows)]
+-            self.privacy_preparation.take();
+             let msg_out = crate::common::make_privacy_mode_msg(
+                 back_notification::PrivacyModeState::PrvOnFailedDenied,
+                 impl_key,
+@@ -5377,9 +5382,8 @@ impl Connection<'_> {
+         }
+ 
+         #[cfg(windows)]
+-        let prepared_display = match self.poll_privacy_preparation(&impl_key) {
+-            Ok(std::task::Poll::Pending) => return,
+-            Ok(std::task::Poll::Ready(display)) => display,
++        let prepared_display = match result {
++            Ok(display) => display,
+             Err(error) => {
+                 const LOG_INTERVAL: Duration = Duration::from_secs(1);
+                 hbb_common::throttled_log!(
 diff --git a/src/virtual_display_manager.rs b/src/virtual_display_manager.rs
-index e21ff39..e816550 100644
+index e21ff39..ba1428d 100644
 --- a/src/virtual_display_manager.rs
 +++ b/src/virtual_display_manager.rs
-@@ -764,6 +764,86 @@ pub mod amyuni_idd {
+@@ -385,6 +385,10 @@ pub mod rustdesk_idd {
+ pub mod amyuni_idd {
+     use super::windows;
+     use crate::platform::{reg_display_settings, win_device};
++    use ::windows::Win32::{
++        Devices::Display::*,
++        Graphics::Gdi::{DISPLAYCONFIG_PATH_ACTIVE, DISPLAYCONFIG_PATH_MODE_IDX_INVALID},
++    };
+     use hbb_common::{bail, lazy_static, log, tokio::time::Instant, ResultType};
+     use std::{
+         ptr::null_mut,
+@@ -413,7 +417,12 @@ pub mod amyuni_idd {
+     const PRIVACY_DISPLAY_STABLE_FOR: Duration = Duration::from_secs(5);
+     const PRIVACY_INITIALIZATION_POLL: Duration = Duration::from_millis(300);
+     const PRIVACY_MONITOR_TIMEOUT: Duration = Duration::from_secs(6);
+-    const PRIVACY_MONITOR_INDEX: u32 = 0;
++    const PRIVACY_OUTPUT_POLL: Duration = Duration::from_millis(50);
++    // A peer can restore its saved display before requesting privacy mode.
++    // Remember a borrowed path separately from monitors created by this process.
++    static PREPARATION_LOCK: Mutex<Option<TargetId>> = Mutex::new(None);
++    // Cover the handoff to the connection, including a dropped result awaiting cleanup.
++    static PRIVACY_OUTPUT_IN_USE: atomic::AtomicBool = atomic::AtomicBool::new(false);
+     // Accessed under PREPARATION_LOCK; failed first-install work must survive retries.
+     static PRIVACY_INITIALIZATION_PENDING: atomic::AtomicBool = atomic::AtomicBool::new(false);
+ 
+@@ -537,7 +546,25 @@ pub mod amyuni_idd {
+ 
+     pub fn reset_all() -> ResultType<()> {
+         let _ = crate::privacy_mode::turn_off_privacy(0, None);
+-        let _ = plug_out_monitor(super::IDD_PLUG_OUT_ALL_INDEX, true, false);
++        // A cancelled preparation owns its rollback, including an inactive target
++        // that a bulk unplug cannot identify. Never race its driver request.
++        if let Ok(mut borrowed) = PREPARATION_LOCK.try_lock() {
++            if !PRIVACY_OUTPUT_IN_USE.load(atomic::Ordering::Acquire) {
++                if let Err(error) = remove_session_monitors(
++                    &mut borrowed,
++                    super::IDD_PLUG_OUT_ALL_INDEX,
++                    true,
++                    false,
++                ) {
++                    hbb_common::throttled_log!(
++                        DIAGNOSTIC_LOG_INTERVAL,
++                        error,
++                        "Failed to restore session displays: {}",
++                        error
++                    );
++                }
++            }
++        }
+         *LAST_PLUG_IN_HEADLESS_TIME.lock().unwrap() = None;
+         Ok(())
+     }
+@@ -583,10 +610,26 @@ pub mod amyuni_idd {
+         add: bool,
+         is_driver_async_installed: bool,
+         wait_timeout: Option<Duration>,
++    ) -> ResultType<()> {
++        let reg_connectivity_old = reg_display_settings::read_reg_connectivity();
++        request_monitor(add, is_driver_async_installed, wait_timeout)?;
++        // Only ordinary monitor requests need the delayed resolution workaround.
++        // Privacy mode explicitly sets its resolution when committing the switch.
++        if let Ok(old_connectivity_old) = reg_connectivity_old {
++            std::thread::spawn(move || {
++                try_reset_resolution_on_first_plug_in(old_connectivity_old.len(), 1920, 1080);
++            });
++        }
++        Ok(())
++    }
++
++    fn request_monitor(
++        add: bool,
++        is_driver_async_installed: bool,
++        wait_timeout: Option<Duration>,
+     ) -> ResultType<()> {
+         let timeout = Duration::from_secs(3);
+         let now = Instant::now();
+-        let reg_connectivity_old = reg_display_settings::read_reg_connectivity();
+         loop {
+             match plug_monitor_(add, wait_timeout) {
+                 Ok(_) => {
+@@ -607,13 +650,6 @@ pub mod amyuni_idd {
+                 }
+             }
+         }
+-        // Workaround for the issue that we can't set the default the resolution.
+-        if let Ok(old_connectivity_old) = reg_connectivity_old {
+-            std::thread::spawn(move || {
+-                try_reset_resolution_on_first_plug_in(old_connectivity_old.len(), 1920, 1080);
+-            });
+-        }
+-
          Ok(())
      }
  
-+    // A global extend request can succeed while leaving the Amyuni target
-+    // inactive on multi-monitor systems. Preserve active paths and their modes.
-+    fn attach_privacy_output() -> ResultType<()> {
-+        use ::windows::Win32::Devices::Display::*;
-+        use ::windows::Win32::Graphics::Gdi::{
-+            DISPLAYCONFIG_PATH_ACTIVE, DISPLAYCONFIG_PATH_MODE_IDX_INVALID,
+@@ -638,6 +674,18 @@ pub mod amyuni_idd {
+     }
+ 
+     pub fn plug_in_headless() -> ResultType<()> {
++        // Display enumeration can transiently be empty during a privacy switch.
++        // A reconnect must not request another headless monitor in that window.
++        let _preparation = match PREPARATION_LOCK.try_lock() {
++            Ok(guard) => guard,
++            Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
++            Err(error) => bail!("Display preparation is unavailable: {}", error),
 +        };
-+        let (mut n, mut k) = (0, 0);
-+        unsafe { GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &mut n, &mut k) }.ok()?;
-+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); n as usize];
-+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); k as usize];
-+        unsafe {
-+            QueryDisplayConfig(
-+                QDC_ALL_PATHS,
-+                &mut n,
-+                paths.as_mut_ptr(),
-+                &mut k,
-+                modes.as_mut_ptr(),
-+                None,
-+            )
++        if PRIVACY_OUTPUT_IN_USE.load(atomic::Ordering::Acquire)
++            || windows::is_amyuni_source(None, false)
++        {
++            return Ok(());
 +        }
-+        .ok()?;
-+        paths.truncate(n as usize);
-+        modes.truncate(k as usize);
-+        let mut active: Vec<_> = paths
-+            .iter()
-+            .copied()
-+            .filter(|path| path.flags & DISPLAYCONFIG_PATH_ACTIVE != 0)
-+            .collect();
+         let mut tm = LAST_PLUG_IN_HEADLESS_TIME.lock().unwrap();
+         if let Some(tm) = &mut *tm {
+             if tm.elapsed() < Duration::from_secs(3) {
+@@ -656,7 +704,29 @@ pub mod amyuni_idd {
+         plug_in_monitor_(true, is_async, Some(Duration::from_millis(3_000)))
+     }
+ 
++    fn session_display_lock() -> ResultType<std::sync::MutexGuard<'static, Option<TargetId>>> {
++        let guard = PREPARATION_LOCK
++            .try_lock()
++            .map_err(|_| hbb_common::anyhow::anyhow!("A display change is already in progress."))?;
++        if PRIVACY_OUTPUT_IN_USE.load(atomic::Ordering::Acquire) {
++            bail!(crate::privacy_mode::OCCUPIED);
++        }
++        Ok(guard)
++    }
++
+     pub fn plug_in_monitor() -> ResultType<()> {
++        let mut borrowed = session_display_lock()?;
++        // Amyuni can light up an existing detached display together with a
++        // newly plugged one. Restore the first display without a driver add.
++        if VIRTUAL_DISPLAY_COUNT.load(atomic::Ordering::Relaxed) == 0
++            && !windows::is_amyuni_source(None, false)
++            && windows::is_amyuni_source(None, true)
++        {
++            if let Some(target) = attach_inactive_output()? {
++                *borrowed = Some(target);
++                return Ok(());
++            }
++        }
+         let mut is_async = false;
+         if let Err(e) = check_install_driver(&mut is_async) {
+             log::error!("Failed to install driver: {}", e);
+@@ -764,6 +834,238 @@ pub mod amyuni_idd {
+         Ok(())
+     }
+ 
++    fn display_config() -> ResultType<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)>
++    {
++        use ::windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
++        // The list can grow between the two API calls during hot-plug.
++        for _ in 0..3 {
++            let (mut n, mut k) = (0, 0);
++            unsafe { GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &mut n, &mut k) }.ok()?;
++            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); n as usize];
++            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); k as usize];
++            let rc = unsafe {
++                QueryDisplayConfig(
++                    QDC_ALL_PATHS,
++                    &mut n,
++                    paths.as_mut_ptr(),
++                    &mut k,
++                    modes.as_mut_ptr(),
++                    None,
++                )
++            };
++            if rc == ERROR_INSUFFICIENT_BUFFER {
++                continue;
++            }
++            rc.ok()?;
++            paths.truncate(n as usize);
++            modes.truncate(k as usize);
++            return Ok((paths, modes));
++        }
++        bail!("Display configuration kept changing.");
++    }
++
++    fn apply_paths(
++        active: &[DISPLAYCONFIG_PATH_INFO],
++        modes: &[DISPLAYCONFIG_MODE_INFO],
++    ) -> ResultType<()> {
 +        if active.is_empty() {
-+            bail!("No active desktop to extend.");
++            bail!("Cannot remove the last active display.");
 +        }
-+        let mut extra = paths
-+            .into_iter()
-+            .find(|path| {
-+                if path.flags & DISPLAYCONFIG_PATH_ACTIVE != 0
-+                    || !path.targetInfo.targetAvailable.as_bool()
-+                {
-+                    return false;
-+                }
-+                let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
-+                source.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
-+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-+                    size: std::mem::size_of_val(&source) as u32,
-+                    adapterId: path.sourceInfo.adapterId,
-+                    id: path.sourceInfo.id,
-+                };
-+                (unsafe { DisplayConfigGetDeviceInfo(&mut source.header) == 0 })
-+                    && windows::is_inactive_amyuni_source(&source.viewGdiDeviceName)
-+            })
-+            .ok_or_else(|| hbb_common::anyhow::anyhow!("No available inactive Amyuni output."))?;
-+        // Windows selects the preferred mode and position for just the new target.
-+        extra.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-+        extra.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-+        extra.flags = DISPLAYCONFIG_PATH_ACTIVE;
-+        active.push(extra);
 +        for operation in [SDC_VALIDATE, SDC_APPLY] {
 +            let flags = SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | operation;
-+            let rc = unsafe { SetDisplayConfig(Some(&active), Some(&modes), flags) };
++            let rc = unsafe { SetDisplayConfig(Some(active), Some(modes), flags) };
 +            if rc != 0 {
 +                return Err(std::io::Error::from_raw_os_error(rc).into());
 +            }
@@ -238,16 +823,187 @@ index e21ff39..e816550 100644
 +        Ok(())
 +    }
 +
-+    fn activate_privacy_monitor(cancelled: &impl Fn() -> bool) -> ResultType<()> {
-+        if get_monitor_count() == 0 && !cancelled() {
-+            attach_privacy_output()?;
-+            let start = Instant::now();
-+            while get_monitor_count() == 0 && start.elapsed() < Duration::from_secs(5) {
-+                if cancelled() {
-+                    bail!("Privacy mode preparation cancelled.");
-+                }
-+                std::thread::sleep(PRIVACY_INITIALIZATION_POLL);
++    // A single target may have several possible GDI sources. It is still one monitor.
++    #[derive(Clone, Copy, Debug, PartialEq)]
++    struct TargetId {
++        adapter: ::windows::Win32::Foundation::LUID,
++        id: u32,
++    }
++
++    fn target_id(path: &DISPLAYCONFIG_PATH_INFO) -> TargetId {
++        TargetId {
++            adapter: path.targetInfo.adapterId,
++            id: path.targetInfo.id,
++        }
++    }
++
++    fn source_name(path: &DISPLAYCONFIG_PATH_INFO) -> ResultType<[u16; 32]> {
++        let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
++        source.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
++            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
++            size: std::mem::size_of_val(&source) as u32,
++            adapterId: path.sourceInfo.adapterId,
++            id: path.sourceInfo.id,
++        };
++        let rc = unsafe { DisplayConfigGetDeviceInfo(&mut source.header) };
++        if rc != 0 {
++            return Err(std::io::Error::from_raw_os_error(rc).into());
++        }
++        Ok(source.viewGdiDeviceName)
++    }
++
++    fn inactive_output(
++        paths: &[DISPLAYCONFIG_PATH_INFO],
++        is_amyuni: impl Fn(&DISPLAYCONFIG_PATH_INFO) -> ResultType<bool>,
++    ) -> ResultType<Option<DISPLAYCONFIG_PATH_INFO>> {
++        let mut lookup_error = None;
++        for path in paths {
++            if !path.targetInfo.targetAvailable.as_bool()
++                || paths.iter().any(|active| {
++                    active.flags & DISPLAYCONFIG_PATH_ACTIVE != 0
++                        && (target_id(active) == target_id(path)
++                            || (active.sourceInfo.adapterId == path.sourceInfo.adapterId
++                                && active.sourceInfo.id == path.sourceInfo.id))
++                })
++            {
++                continue;
 +            }
++            match is_amyuni(path) {
++                Ok(true) => return Ok(Some(*path)),
++                Ok(false) => {}
++                Err(err) => lookup_error = Some(err),
++            }
++        }
++        // An incomplete enumeration must never be interpreted as permission to add.
++        if let Some(err) = lookup_error {
++            return Err(err);
++        }
++        Ok(None)
++    }
++
++    fn attach_inactive_output() -> ResultType<Option<TargetId>> {
++        let (paths, modes) = display_config()?;
++        let mut active: Vec<_> = paths
++            .iter()
++            .copied()
++            .filter(|p| p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0)
++            .collect();
++        if active.is_empty() {
++            bail!(crate::privacy_mode::NO_PHYSICAL_DISPLAYS);
++        }
++        let Some(mut extra) = inactive_output(&paths, |p| {
++            Ok(windows::is_inactive_amyuni_source(&source_name(p)?))
++        })?
++        else {
++            return Ok(None);
++        };
++        let target = target_id(&extra);
++        extra.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
++        extra.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
++        extra.flags = DISPLAYCONFIG_PATH_ACTIVE;
++        active.push(extra);
++        apply_paths(&active, &modes)?;
++        Ok(Some(target))
++    }
++
++    // Restore only the path we activated. Amyuni's unplug command cannot select a target.
++    fn detach_borrowed_output(target: TargetId) -> ResultType<()> {
++        let (paths, modes) = display_config()?;
++        let mut active: Vec<_> = paths
++            .into_iter()
++            .filter(|p| p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0)
++            .collect();
++        let Some(path) = active.iter().find(|p| target_id(p) == target) else {
++            return Ok(());
++        };
++        if !windows::is_amyuni_source(Some(&source_name(path)?), false) {
++            bail!("Borrowed display identity changed.");
++        }
++        active.retain(|p| target_id(p) != target);
++        apply_paths(&active, &modes)
++    }
++
++    #[derive(Debug)]
++    enum MonitorChange {
++        Created,
++        Reactivated(TargetId),
++    }
++
++    pub struct PreparedMonitor(Option<MonitorChange>);
++
++    impl PreparedMonitor {
++        pub fn was_created(&self) -> bool {
++            matches!(self.0, Some(MonitorChange::Created))
++        }
++
++        fn restore(change: MonitorChange) -> ResultType<()> {
++            let result = match change {
++                MonitorChange::Created => cleanup_prepared_monitor(),
++                MonitorChange::Reactivated(target) => detach_borrowed_output(target),
++            };
++            PRIVACY_OUTPUT_IN_USE.store(false, atomic::Ordering::Release);
++            result
++        }
++
++        pub fn release(mut self) -> ResultType<()> {
++            if let Some(change) = self.0.take() {
++                Self::restore(change)?;
++            }
++            Ok(())
++        }
++    }
++
++    impl Drop for PreparedMonitor {
++        fn drop(&mut self) {
++            // An abandoned oneshot can be dropped on the connection's async executor.
++            if let Some(change) = self.0.take() {
++                std::thread::spawn(move || {
++                    if let Err(err) = Self::restore(change) {
++                        hbb_common::throttled_log!(
++                            DIAGNOSTIC_LOG_INTERVAL,
++                            error,
++                            "Cancelled privacy monitor cleanup failed: {}",
++                            err
++                        );
++                    }
++                });
++            }
++        }
++    }
++
++    fn activate_privacy_monitor(
++        mut attached: bool,
++        cancelled: &impl Fn() -> bool,
++    ) -> ResultType<()> {
++        let start = Instant::now();
++        while get_monitor_count() == 0 {
++            if cancelled() {
++                bail!("Privacy mode preparation cancelled.");
++            }
++            if start.elapsed() >= PRIVACY_MONITOR_TIMEOUT {
++                bail!("No active virtual displays after privacy mode preparation.");
++            }
++            if !attached {
++                // A newly requested target may first appear detached from the desktop.
++                // Wait for an in-flight activation rather than touching another target.
++                if windows::is_amyuni_source(None, false) {
++                    attached = true;
++                } else {
++                    match attach_inactive_output() {
++                        Ok(Some(_)) => {
++                            attached = true;
++                            continue;
++                        }
++                        Ok(None) => {}
++                        // During plug-in Windows can invalidate a just-enumerated path.
++                        Err(error) if start.elapsed() < Duration::from_millis(500) => {
++                            log::trace!("Display configuration settling: {error}");
++                        }
++                        Err(error) => return Err(error),
++                    }
++                }
++            }
++            std::thread::sleep(PRIVACY_OUTPUT_POLL);
 +        }
 +        finish_privacy_initialization()
 +    }
@@ -255,19 +1011,338 @@ index e21ff39..e816550 100644
      fn finish_privacy_initialization() -> ResultType<()> {
          if PRIVACY_INITIALIZATION_PENDING.load(atomic::Ordering::Relaxed) {
              wait_for_privacy_display_stability()?;
-@@ -844,7 +924,7 @@ pub mod amyuni_idd {
+@@ -777,9 +1079,9 @@ pub mod amyuni_idd {
+     }
+ 
+     fn lock_privacy_preparation<'a>(
+-        lock: &'a Mutex<()>,
++        lock: &'a Mutex<Option<TargetId>>,
+         cancelled: impl Fn() -> bool,
+-    ) -> ResultType<std::sync::MutexGuard<'a, ()>> {
++    ) -> ResultType<std::sync::MutexGuard<'a, Option<TargetId>>> {
+         // A cancelled first-install worker still finishes initialization. Let retries
+         // wait for it, but release cancelled waiters without waiting for the lock.
+         loop {
+@@ -797,18 +1099,21 @@ pub mod amyuni_idd {
+     }
+ 
+     fn cleanup_prepared_monitor() -> ResultType<()> {
++        if VIRTUAL_DISPLAY_COUNT.load(atomic::Ordering::Relaxed) == 0 {
++            bail!("The virtual display is managed by other processes.");
++        }
+         let monitor_count = get_monitor_count();
++        if monitor_count > 1 {
++            bail!(
++                "Cannot safely select a temporary display among multiple active Amyuni displays."
++            );
++        }
+         if monitor_count == 0 {
+             // The driver can create an inactive monitor that enumeration misses.
+             // Undo its request directly; normal unplug may reject a physical-only layout.
+             plug_monitor_(false, None)?;
+             return Ok(());
          }
-         plug_in_monitor_(true, is_async, Some(PRIVACY_MONITOR_TIMEOUT))?;
-         // Complete observation even if cancelled, so a retry can reuse the result.
+-        // Keep single-monitor safety checks here because plug_out_monitor
+-        // discards driver errors in its bulk-removal loop.
+-        if VIRTUAL_DISPLAY_COUNT.load(atomic::Ordering::Relaxed) == 0 {
+-            bail!("The virtual display is managed by other processes.");
+-        }
+         match windows::get_device_names(None).len() {
+             0 => return Ok(()),
+             1 => bail!("This only virtual display cannot be plugged out."),
+@@ -822,53 +1127,82 @@ pub mod amyuni_idd {
+         Ok(())
+     }
+ 
+-    pub fn prepare_privacy_monitor(cancelled: impl Fn() -> bool) -> ResultType<Option<u32>> {
+-        static PREPARATION_LOCK: Mutex<()> = Mutex::new(());
+-        let _preparation = lock_privacy_preparation(&PREPARATION_LOCK, &cancelled)?;
+-        if cancelled() {
+-            bail!("Privacy mode preparation cancelled.");
++    fn prepare_output(
++        active: impl Fn() -> bool,
++        attach: impl FnOnce() -> ResultType<Option<TargetId>>,
++        create: impl FnOnce() -> ResultType<()>,
++    ) -> ResultType<Option<MonitorChange>> {
++        if active() {
++            return Ok(None);
++        }
++        if let Some(target) = attach()? {
++            return Ok(Some(MonitorChange::Reactivated(target)));
+         }
+-        if get_monitor_count() > 0 {
+-            finish_privacy_initialization()?;
++        // Recheck after enumeration: Windows may just have activated the target.
++        if active() {
+             return Ok(None);
+         }
+-        if windows::get_device_names(None).is_empty() {
+-            bail!(crate::privacy_mode::NO_PHYSICAL_DISPLAYS);
++        create()?;
++        Ok(Some(MonitorChange::Created))
++    }
++
++    pub fn prepare_privacy_monitor(
++        cancelled: impl Fn() -> bool,
++    ) -> ResultType<Option<PreparedMonitor>> {
++        let session_output = lock_privacy_preparation(&PREPARATION_LOCK, &cancelled)?;
++        if PRIVACY_OUTPUT_IN_USE.load(atomic::Ordering::Acquire) {
++            bail!(crate::privacy_mode::OCCUPIED);
+         }
+-        let mut is_async = false;
+-        if check_install_driver(&mut is_async)? {
+-            PRIVACY_INITIALIZATION_PENDING.store(true, atomic::Ordering::Relaxed);
++        if cancelled() {
++            bail!("Privacy mode preparation cancelled.");
+         }
+-        if get_monitor_count() == VIRTUAL_DISPLAY_MAX_COUNT {
+-            bail!("There are already {VIRTUAL_DISPLAY_MAX_COUNT} monitors plugged in.");
++        // The first-frame replay sends the display and privacy requests back to
++        // back. The driver may have accepted the first before GDI can see it.
++        if session_output.is_some() || VIRTUAL_DISPLAY_COUNT.load(atomic::Ordering::Relaxed) > 0 {
++            activate_privacy_monitor(false, &cancelled)?;
++            return Ok(None);
+         }
+-        plug_in_monitor_(true, is_async, Some(PRIVACY_MONITOR_TIMEOUT))?;
+-        // Complete observation even if cancelled, so a retry can reuse the result.
 -        if let Err(error) = finish_privacy_initialization() {
-+        if let Err(error) = activate_privacy_monitor(&cancelled) {
-             let cleanup = cleanup_prepared_monitor();
+-            let cleanup = cleanup_prepared_monitor();
++        let change = prepare_output(
++            // An active GDI source may not have current settings yet.
++            || windows::is_amyuni_source(None, false),
++            attach_inactive_output,
++            || {
++                if cancelled() {
++                    bail!("Privacy mode preparation cancelled.");
++                }
++                let mut is_async = false;
++                if check_install_driver(&mut is_async)? {
++                    PRIVACY_INITIALIZATION_PENDING.store(true, atomic::Ordering::Relaxed);
++                }
++                if cancelled() {
++                    bail!("Privacy mode preparation cancelled.");
++                }
++                request_monitor(true, is_async, None)
++            },
++        )?;
++        let Some(change) = change else {
++            activate_privacy_monitor(true, &cancelled)?;
++            return Ok(None);
++        };
++        let attached = matches!(change, MonitorChange::Reactivated(_));
++        PRIVACY_OUTPUT_IN_USE.store(true, atomic::Ordering::Release);
++        let monitor = PreparedMonitor(Some(change));
++        if let Err(error) = activate_privacy_monitor(attached, &cancelled) {
++            let cleanup = monitor.release();
              hbb_common::throttled_log!(
                  DIAGNOSTIC_LOG_INTERVAL,
-@@ -977,6 +1057,26 @@ pub mod amyuni_idd {
+                 error,
+-                "First-use display initialization failed: {}; cleanup: {:?}",
++                "Privacy display preparation failed: {}; cleanup: {:?}",
+                 error,
+                 cleanup
+             );
+             return Err(error);
+         }
+         if cancelled() {
+-            cleanup_prepared_monitor()?;
++            monitor.release()?;
+             bail!("Privacy mode preparation cancelled.");
+         }
+-        if get_monitor_count() == 0 {
+-            if let Err(error) = cleanup_prepared_monitor() {
+-                bail!(
+-                    "No active virtual displays; preparation cleanup failed: {}",
+-                    error
+-                );
+-            }
+-            bail!("No active virtual displays after privacy mode preparation.");
+-        }
+-        Ok(Some(PRIVACY_MONITOR_INDEX))
++        Ok(Some(monitor))
+     }
+ 
+     // `index` the display index to plug out. -1 means plug out all.
+@@ -876,7 +1210,32 @@ pub mod amyuni_idd {
+     // `force_one` is used to forcibly plug out one virtual display managed by other processes
+     //             if there're no virtual displays managed by RustDesk.
+     pub fn plug_out_monitor(index: i32, force_all: bool, force_one: bool) -> ResultType<()> {
++        let mut borrowed = session_display_lock()?;
++        remove_session_monitors(&mut borrowed, index, force_all, force_one)
++    }
++
++    fn remove_session_monitors(
++        borrowed: &mut Option<TargetId>,
++        index: i32,
++        force_all: bool,
++        force_one: bool,
++    ) -> ResultType<()> {
+         let plug_out_all = index == super::IDD_PLUG_OUT_ALL_INDEX;
++        let mut plug_in_count = VIRTUAL_DISPLAY_COUNT.load(atomic::Ordering::Relaxed);
++        // An explicit second add is driver-owned. Remove that one first on
++        // single-step undo. Never send a driver unplug for the borrowed path.
++        if let Some(target) = *borrowed {
++            if plug_out_all || plug_in_count == 0 {
++                detach_borrowed_output(target)?;
++                *borrowed = None;
++                if !plug_out_all {
++                    return Ok(());
++                }
++            }
++        }
++        if plug_out_all && plug_in_count == 0 {
++            return Ok(());
++        }
+         // If `plug_out_all and force_all` is true, forcibly plug out all virtual displays.
+         // Though the driver may be controlled by other processes,
+         // we still forcibly plug out all virtual displays.
+@@ -887,7 +1246,6 @@ pub mod amyuni_idd {
+         // 4. RustDesk plug out all virtual displays in this call. (RustDesk disconnect)
+         //
+         // This is not a normal scenario, RustDesk will plug out virtual display unexpectedly.
+-        let mut plug_in_count = VIRTUAL_DISPLAY_COUNT.load(atomic::Ordering::Relaxed);
+         let amyuni_count = get_monitor_count();
+         if !plug_out_all {
+             if plug_in_count == 0 && amyuni_count > 0 {
+@@ -977,6 +1335,161 @@ pub mod amyuni_idd {
          use super::*;
          use std::sync::mpsc::{channel, RecvTimeoutError};
  
++        #[test]
++        fn reuses_inactive_target_without_requesting_another_monitor() {
++            let mut paths = Vec::new();
++            for source in 0..4 {
++                let mut p = DISPLAYCONFIG_PATH_INFO::default();
++                p.targetInfo.id = 256;
++                p.sourceInfo.id = source;
++                p.targetInfo.targetAvailable = true.into();
++                paths.push(p);
++            }
++            let change = prepare_output(
++                || false,
++                || {
++                    Ok(inactive_output(&paths, |_| Ok(true))?
++                        .as_ref()
++                        .map(target_id))
++                },
++                || panic!("must not plug in another display"),
++            )
++            .unwrap();
++            assert!(matches!(
++                change,
++                Some(MonitorChange::Reactivated(TargetId { id: 256, .. }))
++            ));
++            paths[3].flags = DISPLAYCONFIG_PATH_ACTIVE;
++            assert!(inactive_output(&paths, |_| Ok(true)).unwrap().is_none());
++            // A matching target ID on another adapter is a distinct display.
++            paths[0].targetInfo.adapterId.LowPart = 7;
++            assert_eq!(
++                target_id(&inactive_output(&paths, |_| Ok(true)).unwrap().unwrap())
++                    .adapter
++                    .LowPart,
++                7
++            );
++        }
++
++        #[test]
++        fn ignores_unavailable_targets_and_busy_sources() {
++            let mut p = DISPLAYCONFIG_PATH_INFO::default();
++            p.flags = DISPLAYCONFIG_PATH_ACTIVE;
++            let mut extra = p;
++            extra.flags = 0;
++            extra.targetInfo.id = 1;
++            extra.targetInfo.targetAvailable = true.into();
++            assert!(inactive_output(&[p, extra], |_| Ok(true))
++                .unwrap()
++                .is_none());
++            extra.sourceInfo.id = 2;
++            extra.targetInfo.targetAvailable = false.into();
++            assert!(inactive_output(&[p, extra], |_| Ok(true))
++                .unwrap()
++                .is_none());
++            extra.targetInfo.targetAvailable = true.into();
++            assert!(inactive_output(&[p, extra], |_| Ok(false))
++                .unwrap()
++                .is_none());
++            assert!(inactive_output(&[p, extra], |_| bail!("lookup failed")).is_err());
++        }
++
++        #[test]
++        fn only_plugs_once_when_enumeration_confirms_no_output() {
++            let mut added = 0;
++            let result = prepare_output(
++                || false,
++                || Ok(None),
++                || {
++                    added += 1;
++                    Ok(())
++                },
++            )
++            .unwrap();
++            assert!(matches!(result, Some(MonitorChange::Created)));
++            assert_eq!(added, 1);
++            assert!(prepare_output(|| true, || panic!(), || panic!())
++                .unwrap()
++                .is_none());
++            assert!(prepare_output(|| false, || bail!("attach failed"), || panic!()).is_err());
++            let active = std::cell::Cell::new(false);
++            assert!(prepare_output(
++                || active.get(),
++                || {
++                    active.set(true);
++                    Ok(None)
++                },
++                || panic!("already active")
++            )
++            .unwrap()
++            .is_none());
++        }
++
++        #[test]
++        #[ignore = "Requires a physical desktop and one connected, inactive Amyuni target"]
++        fn reconnect_and_privacy_share_the_detached_monitor() {
++            let before = windows::get_device_names(None);
++            assert!(!before.is_empty());
++            assert_eq!(get_monitor_count(), 0);
++            let (paths, _) = display_config().unwrap();
++            let target = inactive_output(&paths, |path| {
++                Ok(windows::is_inactive_amyuni_source(&source_name(path)?))
++            })
++            .unwrap()
++            .expect("expected an inactive Amyuni target");
++            for disconnect in [false, true] {
++                super::super::plug_in_monitor(0, Vec::new()).unwrap();
++                let privacy = prepare_privacy_monitor(|| false);
++                let during = display_config();
++                let count = get_monitor_count();
++                if let Ok(Some(extra)) = privacy {
++                    extra.release().unwrap();
++                    reset_all().unwrap();
++                    panic!("privacy mode added a second display");
++                }
++                if disconnect {
++                    reset_all().unwrap();
++                } else {
++                    super::super::plug_out_monitor(
++                        super::super::IDD_PLUG_OUT_ALL_INDEX,
++                        false,
++                        true,
++                    )
++                    .unwrap();
++                }
++                assert!(privacy.is_ok());
++                assert_eq!(count, 1);
++                assert!(during.unwrap().0.iter().any(|p| {
++                    target_id(p) == target_id(&target) && p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0
++                }));
++                assert_eq!(windows::get_device_names(None), before);
++                let (after, _) = display_config().unwrap();
++                assert!(after.iter().any(|p| {
++                    target_id(p) == target_id(&target) && p.targetInfo.targetAvailable.as_bool()
++                }));
++            }
++        }
++
 +        #[test]
 +        #[ignore = "Requires an installed Amyuni driver and temporarily adds a monitor"]
 +        fn prepare_and_remove_temporary_privacy_output() {
@@ -278,10 +1353,10 @@ index e21ff39..e816550 100644
 +                .iter()
 +                .any(|(s, c)| { s == super::super::AMYUNI_IDD_DEVICE_STRING && *c == 0 }));
 +            let result = prepare_privacy_monitor(|| false).unwrap();
-+            assert_eq!(result, Some(PRIVACY_MONITOR_INDEX));
++            let monitor = result.expect("expected a new or reactivated monitor");
 +            let during = windows::get_device_names(None);
 +            let count = get_monitor_count();
-+            cleanup_prepared_monitor().unwrap();
++            monitor.release().unwrap();
 +            assert_eq!(count, 1);
 +            assert!(before.iter().all(|name| during.contains(name)));
 +            assert_eq!(get_monitor_count(), 0);
@@ -291,26 +1366,45 @@ index e21ff39..e816550 100644
          #[test]
          fn restart_unplugs_only_the_recorded_amyuni_display() {
              let saved = r"\\.\DISPLAY2";
-@@ -1066,6 +1166,27 @@ mod windows {
+@@ -995,7 +1508,7 @@ pub mod amyuni_idd {
+             const PENDING_CHECK: Duration = Duration::from_millis(100);
+             const COMPLETION_TIMEOUT: Duration = Duration::from_secs(2);
+             for cancel in [false, true] {
+-                let lock = Mutex::new(());
++                let lock = Mutex::new(None);
+                 let mut held = Some(lock.lock().unwrap());
+                 let cancelled = atomic::AtomicBool::new(false);
+                 let (sender, receiver) = channel();
+@@ -1066,6 +1579,37 @@ mod windows {
          }
      }
  
 +    pub(super) fn is_inactive_amyuni_source(name: &[u16; 32]) -> bool {
++        is_amyuni_source(Some(name), true)
++    }
++
++    pub(super) fn is_amyuni_source(name: Option<&[u16; 32]>, inactive: bool) -> bool {
 +        let mut dd: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
 +        dd.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as DWORD;
 +        for index in 0.. {
 +            if unsafe { EnumDisplayDevicesW(null_mut(), index, &mut dd, 0) } == FALSE {
 +                break;
 +            }
-+            if dd.DeviceName.split(|c| *c == 0).next() == name.split(|c| *c == 0).next() {
-+                return dd.StateFlags & (DISPLAY_DEVICE_ACTIVE | DISPLAY_DEVICE_MIRRORING_DRIVER)
-+                    == 0
-+                    && dd
-+                        .DeviceString
-+                        .iter()
-+                        .copied()
-+                        .zip(super::AMYUNI_IDD_DEVICE_STRING.encode_utf16())
-+                        .all(|(a, b)| a == b);
++            if name.is_some_and(|name| {
++                dd.DeviceName.split(|c| *c == 0).next() != name.split(|c| *c == 0).next()
++            }) {
++                continue;
++            }
++            if dd.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER == 0
++                && (dd.StateFlags & DISPLAY_DEVICE_ACTIVE == 0) == inactive
++                && dd
++                    .DeviceString
++                    .iter()
++                    .copied()
++                    .zip(super::AMYUNI_IDD_DEVICE_STRING.encode_utf16())
++                    .all(|(a, b)| a == b)
++            {
++                return true;
 +            }
 +        }
 +        false

@@ -81,7 +81,7 @@ jobs:
           (cd flutter && flutter pub get --enforce-lockfile)
           flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs --dart-output ./flutter/lib/generated_bridge.dart --c-output ./flutter/macos/Runner/bridge_generated.h
           cd ..
-          tar czf patched.tar.gz source/Cargo.toml source/src/{common,privacy_mode,virtual_display_manager,bridge_generated,bridge_generated.io}.rs overlay/WindowInjection/dllmain.cpp
+          tar czf patched.tar.gz source/Cargo.toml source/src/{common,privacy_mode,privacy_mode/win_virtual_display,server/connection,virtual_display_manager,bridge_generated,bridge_generated.io}.rs overlay/WindowInjection/dllmain.cpp
       - if: needs.watch.outputs.build == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:

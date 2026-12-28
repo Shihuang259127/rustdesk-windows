@@ -29,7 +29,11 @@ pub mod macos;
 #[cfg(windows)]
 mod win_virtual_display;
 #[cfg(windows)]
+pub use crate::virtual_display_manager::amyuni_idd::PreparedMonitor;
+#[cfg(windows)]
 pub use win_virtual_display::{check_privacy_mode, restore_reg_connectivity};
+#[cfg(windows)]
+pub type PrivacyPreparation = oneshot::Receiver<ResultType<Option<PreparedMonitor>>>;
 
 pub const INVALID_PRIVACY_MODE_CONN_ID: i32 = 0;
 pub const OCCUPIED: &'static str = "Privacy occupied by another one.";
@@ -64,7 +68,7 @@ pub trait PrivacyMode: Sync + Send {
     fn get_impl_key(&self) -> &str;
 
     #[cfg(windows)]
-    fn add_prepared_virtual_display(&mut self, _index: u32) -> ResultType<()> {
+    fn add_prepared_virtual_display(&mut self, _monitor: PreparedMonitor) -> ResultType<()> {
         bail!(
             "Prepared virtual displays are unsupported for {}",
             self.get_impl_key()
@@ -222,16 +226,29 @@ fn get_supported_impl(impl_key: &str) -> String {
 }
 
 #[cfg(windows)]
+pub async fn wait_for_privacy_preparation(
+    pending: &mut Option<(String, PrivacyPreparation)>,
+) -> ResultType<Option<PreparedMonitor>> {
+    match pending.as_mut() {
+        Some((_, receiver)) => receiver.await?,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(windows)]
 pub fn prepare_virtual_display(
     impl_key: &str,
     conn_id: i32,
-) -> ResultType<Option<oneshot::Receiver<ResultType<Option<u32>>>>> {
+) -> ResultType<Option<PrivacyPreparation>> {
     const LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
     if get_supported_impl(impl_key) != PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
         || !crate::virtual_display_manager::is_amyuni_idd()
         || !crate::virtual_display_manager::is_virtual_display_supported()
-        || get_privacy_mode_conn_id()
-            .is_some_and(|owner| owner != INVALID_PRIVACY_MODE_CONN_ID && owner != conn_id)
+        || get_privacy_mode_conn_id().is_some_and(|owner| {
+            owner != INVALID_PRIVACY_MODE_CONN_ID
+                && (owner != conn_id
+                    || is_current_privacy_mode_impl(PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY))
+        })
     {
         return Ok(None);
     }
@@ -258,7 +275,7 @@ pub fn prepare_virtual_display(
 pub async fn turn_on_privacy(
     impl_key: &str,
     conn_id: i32,
-    #[cfg(windows)] prepared_display: Option<u32>,
+    #[cfg(windows)] prepared_display: Option<PreparedMonitor>,
 ) -> Option<ResultType<bool>> {
     #[cfg(windows)]
     if get_supported_impl(impl_key) == PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
@@ -297,7 +314,7 @@ fn is_async_privacy_mode() -> bool {
 async fn turn_on_privacy_async(
     impl_key: String,
     conn_id: i32,
-    #[cfg(windows)] prepared_display: Option<u32>,
+    #[cfg(windows)] prepared_display: Option<PreparedMonitor>,
 ) -> Option<ResultType<bool>> {
     let (tx, rx) = oneshot::channel();
     std::thread::spawn(move || {
@@ -364,6 +381,29 @@ mod async_privacy_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn preparation_survives_other_events_and_wakes_without_a_timer_tick() {
+        let (tx, rx) = oneshot::channel();
+        let mut pending = Some(("mode2".to_owned(), rx));
+        let start = tokio::time::Instant::now();
+        tokio::select! {
+            biased;
+            _ = wait_for_privacy_preparation(&mut pending) => panic!("not ready"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(tx.send(Ok(None)).is_ok());
+        assert!(wait_for_privacy_preparation(&mut pending)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+
+        let (tx, rx) = oneshot::channel();
+        pending = Some(("mode2".to_owned(), rx));
+        drop(tx);
+        assert!(wait_for_privacy_preparation(&mut pending).await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn slow_display_switch_returns_its_result_instead_of_a_premature_timeout() {
         let (entered, ready) = mpsc::channel();
         let (finish, wait) = mpsc::channel();
@@ -394,7 +434,7 @@ mod async_privacy_tests {
 fn turn_on_privacy_sync(
     impl_key: &str,
     conn_id: i32,
-    #[cfg(windows)] prepared_display: Option<u32>,
+    #[cfg(windows)] prepared_display: Option<PreparedMonitor>,
 ) -> Option<ResultType<bool>> {
     // Check if privacy mode is already on or occupied by another one
     let mut privacy_mode_lock = PRIVACY_MODE.lock().unwrap();
@@ -438,8 +478,8 @@ fn turn_on_privacy_sync(
 
     let privacy_mode = privacy_mode_lock.as_mut()?;
     #[cfg(windows)]
-    if let Some(index) = prepared_display {
-        if let Err(error) = privacy_mode.add_prepared_virtual_display(index) {
+    if let Some(monitor) = prepared_display {
+        if let Err(error) = privacy_mode.add_prepared_virtual_display(monitor) {
             return Some(Err(error));
         }
     }
