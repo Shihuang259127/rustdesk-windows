@@ -27,7 +27,6 @@ use winapi::{
     },
 };
 
-pub(super) const PRIVACY_MODE_IMPL: &str = "privacy_mode_impl_mag";
 
 pub const ORIGIN_PROCESS_EXE: &'static str = "C:\\Windows\\System32\\RuntimeBroker.exe";
 pub const WIN_TOPMOST_INJECTED_PROCESS_EXE: &'static str = "RuntimeBroker_rustdesk.exe";
@@ -147,7 +146,7 @@ impl PrivacyMode for PrivacyModeImpl {
                     allow_err!(super::set_privacy_mode_state(
                         conn_id,
                         state,
-                        PRIVACY_MODE_IMPL.to_string(),
+                        self.impl_key.clone(),
                         1_000
                     ));
                 }
@@ -157,6 +156,12 @@ impl PrivacyMode for PrivacyModeImpl {
         }
 
         hide_result.map(|_| ())
+    }
+
+    fn hand_over_privacy_screen(&mut self, next: i32) -> ResultType<()> {
+        // Keep the same overlay and local input hook throughout the handoff.
+        self.conn_id = next;
+        Ok(())
     }
 
     #[inline]

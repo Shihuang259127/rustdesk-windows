@@ -49,6 +49,8 @@ pub const PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY: &str = "privacy_mode_impl_virtu
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(tag = "t", content = "c")]
 pub enum PrivacyModeState {
+    #[cfg(windows)]
+    SharedDisplayOn,
     OffSucceeded,
     OffByPeer,
     OffUnknown,
@@ -66,6 +68,11 @@ pub trait PrivacyMode: Sync + Send {
     fn pre_conn_id(&self) -> i32;
 
     fn get_impl_key(&self) -> &str;
+
+    #[cfg(windows)]
+    fn hand_over_privacy_screen(&mut self, _next: i32) -> ResultType<()> {
+        bail!(OCCUPIED)
+    }
 
     #[cfg(windows)]
     fn add_prepared_virtual_display(&mut self, _monitor: PreparedMonitor) -> ResultType<()> {
@@ -197,6 +204,11 @@ pub fn clear() -> Option<()> {
 pub fn switch(impl_key: &str) {
     let mut privacy_mode_lock = PRIVACY_MODE.lock().unwrap();
     if let Some(privacy_mode) = privacy_mode_lock.as_ref() {
+        // A settings update must not remove privacy protection under connected peers.
+        #[cfg(windows)]
+        if shared_display::active(privacy_mode.as_ref()) {
+            return;
+        }
         if privacy_mode.get_impl_key() == impl_key {
             return;
         }
@@ -431,6 +443,21 @@ mod async_privacy_tests {
     }
 }
 
+#[cfg(windows)]
+mod shared_display;
+#[cfg(windows)]
+pub(crate) use shared_display::{
+    defer_display_lock, register_connection, set_share_permission, unregister_connection,
+};
+
+pub(crate) fn sharing_privacy_screen() -> bool {
+    #[cfg(windows)]
+    if let Some(mode) = PRIVACY_MODE.lock().unwrap().as_deref() {
+        return shared_display::active(mode);
+    }
+    false
+}
+
 fn turn_on_privacy_sync(
     impl_key: &str,
     conn_id: i32,
@@ -445,6 +472,14 @@ fn turn_on_privacy_sync(
     let mut cur_impl_key = "".to_string();
     if let Some(privacy_mode) = privacy_mode_lock.as_ref() {
         cur_impl_key = privacy_mode.get_impl_key().to_string();
+        #[cfg(windows)]
+        if let Err(err) = shared_display::check_activation(privacy_mode.as_ref(), &impl_key, conn_id) {
+            return Some(Err(err));
+        }
+        #[cfg(windows)]
+        if shared_display::active(privacy_mode.as_ref()) && cur_impl_key == impl_key {
+            return Some(Ok(true));
+        }
         let check_on_conn_id = privacy_mode.check_on_conn_id(conn_id);
         match check_on_conn_id.as_ref() {
             Ok(true) => {
@@ -484,8 +519,16 @@ fn turn_on_privacy_sync(
         }
     }
 
-    // turn on privacy mode
-    Some(privacy_mode.turn_on_privacy(conn_id))
+    let result = privacy_mode.turn_on_privacy(conn_id);
+    #[cfg(windows)]
+    if matches!(result, Ok(true)) && shared_display::active(privacy_mode.as_ref()) {
+        shared_display::notify_others(
+            conn_id,
+            PrivacyModeState::SharedDisplayOn,
+            privacy_mode.get_impl_key(),
+        );
+    }
+    Some(result)
 }
 
 #[cfg(not(target_os = "ios"))]
@@ -493,6 +536,13 @@ pub(crate) fn close_other_remote_connections_for_privacy(owner_id: i32) {
     use crate::server::{AuthConnType, AUTHED_CONNS};
 
     let privacy_mode_lock = PRIVACY_MODE.lock().unwrap();
+    #[cfg(windows)]
+    if privacy_mode_lock
+        .as_deref()
+        .is_some_and(shared_display::active)
+    {
+        return;
+    }
     // Ownership can change while the caller validates the capturer.
     if privacy_mode_lock.as_ref().map(|mode| mode.pre_conn_id()) != Some(owner_id) {
         return;
@@ -513,13 +563,26 @@ pub(crate) fn close_other_remote_connections_for_privacy(owner_id: i32) {
 
 #[inline]
 pub fn turn_off_privacy(conn_id: i32, state: Option<PrivacyModeState>) -> Option<ResultType<()>> {
-    Some(
-        PRIVACY_MODE
-            .lock()
-            .unwrap()
-            .as_mut()?
-            .turn_off_privacy(conn_id, state),
-    )
+    let mut lock = PRIVACY_MODE.lock().unwrap();
+    let mode = lock.as_deref_mut()?;
+    #[cfg(windows)]
+    if conn_id != INVALID_PRIVACY_MODE_CONN_ID && shared_display::has_other(mode, conn_id) {
+        return Some(Err(anyhow!(OCCUPIED)));
+    }
+    #[cfg(windows)]
+    let shared_owner = shared_display::active(mode).then(|| mode.pre_conn_id());
+    let result = mode.turn_off_privacy(conn_id, state);
+    #[cfg(windows)]
+    if let Some(owner) = shared_owner {
+        if !shared_display::active(mode) {
+            shared_display::notify_others(
+                owner,
+                PrivacyModeState::OffUnknown,
+                mode.get_impl_key(),
+            );
+        }
+    }
+    Some(result)
 }
 
 #[inline]

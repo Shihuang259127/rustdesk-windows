@@ -1292,6 +1292,12 @@ pub fn is_logon_screen() -> bool {
         || is_session_locked_flag(session_id) == Some(true)
 }
 
+// A failed WTS query must not look like an unlock followed by a new lock.
+pub fn ios_logon_state() -> Option<bool> {
+    let id = get_current_process_session_id()?;
+    Some(is_session_prelogin(id)? || is_session_locked_flag(id)?)
+}
+
 fn is_session_prelogin(session_id: u32) -> Option<bool> {
     extern "C" {
         fn get_session_user_info(path: *mut u16, n: u32, session_id: u32) -> u32;

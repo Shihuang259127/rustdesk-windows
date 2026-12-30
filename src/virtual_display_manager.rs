@@ -545,7 +545,10 @@ pub mod amyuni_idd {
     }
 
     pub fn reset_all() -> ResultType<()> {
-        let _ = crate::privacy_mode::turn_off_privacy(0, None);
+        // The last remote guard may already have restored the original topology.
+        if crate::privacy_mode::is_in_privacy_mode() {
+            let _ = crate::privacy_mode::turn_off_privacy(0, None);
+        }
         // A cancelled preparation owns its rollback, including an inactive target
         // that a bulk unplug cannot identify. Never race its driver request.
         if let Ok(mut borrowed) = PREPARATION_LOCK.try_lock() {

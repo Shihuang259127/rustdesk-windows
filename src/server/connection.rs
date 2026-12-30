@@ -78,6 +78,8 @@ pub type Sender = mpsc::UnboundedSender<(Instant, Arc<Message>)>;
 #[cfg(target_os = "linux")]
 mod linux_terminal;
 mod trusted_devices;
+#[cfg(any(windows, test))]
+mod windows_probe;
 
 const FAILURE_IDX_ID_WHITELIST: usize = 2;
 // How long a rejection counts, so also how long a blocked address stays blocked. Longer
@@ -281,6 +283,8 @@ struct InputMouse {
 }
 
 enum MessageInput {
+    #[cfg(windows)]
+    Touch(Option<native_touch::Contact>),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Mouse(InputMouse),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -292,6 +296,7 @@ enum MessageInput {
 }
 
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
+#[cfg_attr(all(windows, test), derive(Default))]
 pub struct SessionKey {
     peer_id: String,
     name: String,
@@ -415,6 +420,8 @@ pub struct Connection<'a> {
     privacy_preparation: Option<(String, privacy_mode::PrivacyPreparation)>,
     control_permissions: Option<ControlPermissions>,
     last_test_delay: Option<Instant>,
+    #[cfg(windows)]
+    probe: windows_probe::Probe,
     network_delay: u32,
     lock_after_session_end: bool,
     show_remote_cursor: bool,
@@ -436,6 +443,12 @@ pub struct Connection<'a> {
     audio_sender: Option<MediaSender>,
     // audio by the remote peer/client
     tx_input: std_mpsc::Sender<MessageInput>,
+    #[cfg(windows)]
+    pending_ios_login: Option<(Instant, String)>,
+    #[cfg(windows)]
+    ios_locked: Option<bool>,
+    #[cfg(windows)]
+    native_touch_enabled: bool,
     // handle input messages
     video_ack_required: bool,
     server_audit_conn: String,
@@ -552,6 +565,18 @@ fn drm_can_serve_login_screen() -> bool {
     false
 }
 
+// Keep delayed input owned by this connection. Its once-per-second timer
+// rechecks Windows lock state before typing. Never replay after a stall.
+#[cfg(windows)]
+fn take_ios_login(pending: &mut Option<(Instant, String)>, now: Instant) -> Option<String> {
+    let age = now.checked_duration_since(pending.as_ref()?.0)?;
+    if age < Duration::from_millis(1200) {
+        return None;
+    }
+    let (_, password) = pending.take()?;
+    (age < Duration::from_secs(3)).then_some(password)
+}
+
 impl Connection<'_> {
     pub async fn start(
         addr: SocketAddr,
@@ -655,6 +680,8 @@ impl Connection<'_> {
             privacy_preparation: None,
             control_permissions,
             last_test_delay: None,
+            #[cfg(windows)]
+            probe: windows_probe::Probe::default(),
             network_delay: 0,
             lock_after_session_end: false,
             show_remote_cursor: false,
@@ -670,6 +697,12 @@ impl Connection<'_> {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             show_my_cursor: false,
             tx_input,
+            #[cfg(windows)]
+            pending_ios_login: None,
+            #[cfg(windows)]
+            ios_locked: None,
+            #[cfg(windows)]
+            native_touch_enabled: false,
             video_ack_required: false,
             server_audit_conn: "".to_owned(),
             server_audit_file: "".to_owned(),
@@ -869,6 +902,11 @@ impl Connection<'_> {
                             }
                             if &name == "keyboard" {
                                 conn.keyboard = enabled;
+                                #[cfg(windows)]
+                                if !enabled {
+                                    conn.cancel_touch();
+                                    conn.pending_ios_login = None;
+                                }
                                 conn.send_permission(Permission::Keyboard, enabled).await;
                                 // Until authorized, only record the value; try_sub_monitor_services subscribes from it.
                                 if let Some(s) = conn.server.upgrade().filter(|_| conn.authorized) {
@@ -944,7 +982,9 @@ impl Connection<'_> {
                                 // when revoking the permission, try to leave privacy mode first.
                                 // Otherwise we could end up in an inconsistent state where
                                 // permission looks disabled while privacy mode is still active.
-                                if !enabled && privacy_mode::is_in_privacy_mode() {
+                                if !enabled && privacy_mode::is_in_privacy_mode()
+                                    && !privacy_mode::sharing_privacy_screen()
+                                {
                                     if let Some(conn_id) = privacy_mode::get_privacy_mode_conn_id() {
                                         if conn_id == conn.inner.id() {
                                             let impl_key =
@@ -976,6 +1016,11 @@ impl Connection<'_> {
                                             }
                                         }
                                     }
+                                }
+                                #[cfg(windows)]
+                                if !privacy_mode::set_share_permission(conn.inner.id(), enabled) {
+                                    conn.on_close("privacy permission revoked", false).await;
+                                    break;
                                 }
                                 conn.privacy_mode = enabled;
                                 conn.send_permission(Permission::PrivacyMode, enabled).await;
@@ -1015,6 +1060,8 @@ impl Connection<'_> {
                             #[cfg(windows)]
                             conn.privacy_preparation.take();
                             let msg_out = match state {
+                                #[cfg(windows)]
+                                privacy_mode::PrivacyModeState::SharedDisplayOn => continue,
                                 privacy_mode::PrivacyModeState::OffSucceeded => {
                                     crate::common::make_privacy_mode_msg(
                                         back_notification::PrivacyModeState::PrvOffSucceeded,
@@ -1119,6 +1166,8 @@ impl Connection<'_> {
                             }
                         }
                     } else {
+                        #[cfg(windows)]
+                        conn.log_receive_gap("stream ended", last_recv_time);
                         conn.on_close("Reset by the peer", true).await;
                         break;
                     }
@@ -1232,6 +1281,18 @@ impl Connection<'_> {
                             break;
                         }
                         #[cfg(windows)]
+                        ipc::Data::PrivacyModeState((_, privacy_mode::PrivacyModeState::SharedDisplayOn, impl_key)) => {
+                            if conn.is_authed_remote_conn() && conn.privacy_mode
+                                && privacy_mode::sharing_privacy_screen()
+                                && privacy_mode::is_current_privacy_mode_impl(&impl_key)
+                            {
+                                conn.send(crate::common::make_privacy_mode_msg(
+                                    back_notification::PrivacyModeState::PrvOnSucceeded,
+                                    impl_key,
+                                )).await;
+                            }
+                        }
+                        #[cfg(windows)]
                         ipc::Data::PrivacyModeState((_, privacy_mode::PrivacyModeState::OffUnknown, impl_key)) => {
                             if privacy_mode::get_cur_impl_key().as_deref() == Some(impl_key.as_str()) {
                                 conn.privacy_preparation = None;
@@ -1263,6 +1324,19 @@ impl Connection<'_> {
                 _ = second_timer.tick() => {
                     #[cfg(windows)]
                     conn.portable_check();
+                    #[cfg(windows)]
+                    if conn.authorized && conn.ios_locked.is_some() && conn.peer_keyboard_enabled() {
+                        conn.sync_ios_lock().await;
+                    }
+                    #[cfg(windows)]
+                    if let Some(password) = take_ios_login(
+                        &mut conn.pending_ios_login,
+                        Instant::now(),
+                    ) {
+                        if conn.authorized && conn.peer_keyboard_enabled() {
+                            conn.type_auto_login_password(password, false).await;
+                        }
+                    }
                     raii::AuthedConnID::check_wake_lock_on_setting_changed();
                     if let Some((instant, minute)) = conn.auto_disconnect_timer.as_ref() {
                         if instant.elapsed().as_secs() > minute * 60 {
@@ -1277,14 +1351,16 @@ impl Connection<'_> {
                 }
                 _ = test_delay_timer.tick() => {
                     if last_recv_time.elapsed() >= SEC30 {
+                        #[cfg(windows)]
+                        conn.log_receive_gap("receive timeout", last_recv_time);
                         conn.on_close("Timeout", true).await;
                         break;
                     }
                     // The control end will jump out of the loop after receiving LoginResponse and will not reply to the TestDelay
-                    if conn.last_test_delay.is_none() && !(conn.port_forward_socket.is_some() && conn.authorized) {
-                        conn.last_test_delay = Some(Instant::now());
+                    if let Some(tag) = conn.next_probe() {
                         let mut msg_out = Message::new();
                         msg_out.set_test_delay(TestDelay{
+                            time: tag,
                             last_delay: conn.network_delay,
                             target_bitrate: video_service::VIDEO_QOS.lock().unwrap().bitrate(),
                             ..Default::default()
@@ -1317,6 +1393,8 @@ impl Connection<'_> {
             conn.try_empty_file_clipboard();
         }
 
+        // Windows transfers or restores the screen atomically when the auth guard drops.
+        #[cfg(not(windows))]
         if let Some(video_privacy_conn_id) = privacy_mode::get_privacy_mode_conn_id() {
             if video_privacy_conn_id == id {
                 let _ = Self::turn_off_privacy_to_msg(id, String::new());
@@ -1349,6 +1427,8 @@ impl Connection<'_> {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn handle_input(receiver: std_mpsc::Receiver<MessageInput>, tx: Sender) {
+        #[cfg(windows)]
+        let mut touch = native_touch::Touch::default();
         let mut block_input_mode = false;
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
@@ -1360,6 +1440,10 @@ impl Connection<'_> {
         loop {
             match receiver.recv_timeout(std::time::Duration::from_millis(500)) {
                 Ok(v) => match v {
+                    #[cfg(windows)]
+                    MessageInput::Touch(Some(point)) => touch.input(point),
+                    #[cfg(windows)]
+                    MessageInput::Touch(None) => touch.cancel(),
                     MessageInput::Mouse(mouse_input) => {
                         handle_mouse(
                             &mouse_input.msg,
@@ -1509,7 +1593,9 @@ impl Connection<'_> {
     }
 
     async fn check_privacy_mode_on(&mut self) -> bool {
-        if privacy_mode::is_in_privacy_mode() {
+        if privacy_mode::is_in_privacy_mode()
+            && !(self.privacy_mode && privacy_mode::sharing_privacy_screen())
+        {
             self.send_login_error_before_close("Someone turns on privacy mode, exit")
                 .await;
             false
@@ -2025,13 +2111,21 @@ impl Connection<'_> {
         } else {
             (0, AuthConnType::Remote)
         };
-        self.authed_conn_id = Some(self::raii::AuthedConnID::new(
+        self.authed_conn_id = self::raii::AuthedConnID::new(
             self.inner.id(),
             auth_conn_type,
             self.session_key(),
             self.tx_from_authed.clone(),
             self.lr.clone(),
-        ));
+            #[cfg(windows)]
+            self.privacy_mode,
+        );
+        if self.authed_conn_id.is_none() {
+            self.authorized = false;
+            self.send_login_error_before_close("Someone turns on privacy mode, exit")
+                .await;
+            return false;
+        }
         self.session_last_recv_time = SESSIONS
             .lock()
             .unwrap()
@@ -2303,6 +2397,28 @@ impl Connection<'_> {
                             ..Default::default()
                         })
                         .into();
+                    }
+                    // Only an authenticated iOS desktop session needs this initial
+                    // snapshot. OSLogin still checks the live state before typing.
+                    #[cfg(windows)]
+                    if self.peer_keyboard_enabled()
+                        && self.lr.my_platform == hbb_common::whoami::Platform::Ios.to_string()
+                    {
+                        self.native_touch_enabled =
+                            !portable_client::running() && native_touch::supported();
+                        if self.native_touch_enabled {
+                            platform_additions.insert("native_touch_v1".into(), json!(true));
+                        }
+                        match tokio::task::spawn_blocking(crate::platform::ios_logon_state).await {
+                            Ok(Some(locked)) => {
+                                self.ios_locked = self.lr.watch_windows_lock.then_some(locked);
+                                platform_additions.insert("windows_locked".into(), json!(locked));
+                            }
+                            Ok(None) => (),
+                            Err(e) => log::warn!("Could not check Windows lock state: {e}"),
+                        }
+                        pi.platform_additions =
+                            serde_json::Value::Object(platform_additions).to_string();
                     }
                     res.set_peer_info(pi);
                     sub_service = true;
@@ -2632,10 +2748,68 @@ impl Connection<'_> {
         self.tx_input.send(MessageInput::Key((msg, press))).ok();
     }
 
+    #[cfg(windows)]
+    fn cancel_touch(&self) {
+        if self.native_touch_enabled {
+            let _ = self.tx_input.send(MessageInput::Touch(None));
+        }
+    }
+
+    #[cfg(windows)]
+    fn native_contact(&self, p: &NativeContact) {
+        if !self.native_touch_enabled || !self.authorized || !self.peer_keyboard_enabled() {
+            return;
+        }
+        if p.phase == 0 || p.display as usize != self.display_idx || portable_client::running() {
+            self.cancel_touch();
+            return;
+        }
+        let Some(d) = display_service::get_display_info(self.display_idx) else {
+            self.cancel_touch();
+            return;
+        };
+        if p.x < d.x
+            || p.y < d.y
+            || p.x >= d.x.saturating_add(d.width)
+            || p.y >= d.y.saturating_add(d.height)
+        {
+            self.cancel_touch();
+            return;
+        }
+        let point = native_touch::Contact {
+            id: p.id,
+            phase: p.phase,
+            x: p.x,
+            y: p.y,
+        };
+        let _ = self.tx_input.send(MessageInput::Touch(Some(point)));
+    }
+
+    #[cfg(windows)]
+    async fn sync_ios_lock(&mut self) {
+        let Ok(Some(locked)) = tokio::task::spawn_blocking(crate::platform::ios_logon_state).await
+        else {
+            return;
+        };
+        if self.ios_locked == Some(locked) {
+            return;
+        }
+        if !locked {
+            self.pending_ios_login = None;
+        }
+        let mut misc = Misc::new();
+        misc.set_windows_locked(locked);
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        if self.stream.send(&msg).await.is_ok() {
+            self.ios_locked = Some(locked);
+        }
+    }
+
     // Auto Login: the password and Return the client would otherwise type itself, typed only if a
     // check right before finds the logon or lock screen.
     #[cfg(any(target_os = "windows", target_os = "macos"))]
-    async fn type_auto_login_password(&self, password: String) {
+    async fn type_auto_login_password(&mut self, password: String, wake: bool) {
         // A peer can send this at any rate, hence the throttled logs.
         let at_logon_screen = tokio::task::spawn_blocking(crate::platform::is_logon_screen)
             .await
@@ -2659,6 +2833,17 @@ impl Connection<'_> {
         let mut key_event = KeyEvent::new();
         key_event.mode = KeyboardMode::Legacy.into();
         key_event.press = true;
+        #[cfg(windows)]
+        if wake {
+            // iOS sends OSLogin without the desktop client's preliminary click.
+            // A non-printing key dismisses the clock without submitting a form.
+            key_event.set_control_key(ControlKey::UpArrow);
+            self.input_key(key_event, true);
+            self.pending_ios_login = Some((Instant::now(), password));
+            return;
+        }
+        #[cfg(not(windows))]
+        let _ = wake;
         key_event.set_seq(password);
         self.input_key(key_event.clone(), false);
         key_event.set_control_key(ControlKey::Return);
@@ -3036,6 +3221,16 @@ impl Connection<'_> {
     }
 
     async fn on_message(&mut self, msg: Message) -> bool {
+        #[cfg(windows)]
+        if matches!(
+            msg.union.as_ref(),
+            Some(message::Union::KeyEvent(_))
+                | Some(message::Union::MouseEvent(_))
+                | Some(message::Union::PointerDeviceEvent(_))
+                | Some(message::Union::OsLogin(_))
+        ) {
+            self.pending_ios_login = None;
+        }
         if let Some(message::Union::Misc(misc)) = &msg.union {
             // Move the CloseReason forward, as this message needs to be received when unauthorized, especially for kcp.
             if let Some(misc::Union::CloseReason(s)) = &misc.union {
@@ -3286,6 +3481,10 @@ impl Connection<'_> {
                 self.inner.send(msg_out.into());
             } else {
                 if let Some(tm) = self.last_test_delay {
+                    #[cfg(windows)]
+                    if self.is_authed_remote_conn() && !self.probe.accepts(t.time) {
+                        return true;
+                    }
                     self.last_test_delay = None;
                     let new_delay = tm.elapsed().as_millis() as u32;
                     video_service::VIDEO_QOS
@@ -3392,6 +3591,14 @@ impl Connection<'_> {
                 Some(message::Union::PointerDeviceEvent(pde)) => {
                     if self.is_authed_view_camera_conn() {
                         return true;
+                    }
+                    #[cfg(windows)]
+                    if let Some(pointer_device_event::Union::TouchEvent(touch)) = &pde.union {
+                        if let Some(touch_event::Union::NativeContact(p)) = &touch.union {
+                            self.native_contact(p);
+                            self.update_auto_disconnect_timer();
+                            return true;
+                        }
                     }
                     #[cfg(target_os = "android")]
                     if !self.peer_keyboard_enabled() {
@@ -3554,7 +3761,11 @@ impl Connection<'_> {
                 #[cfg(any(target_os = "windows", target_os = "macos"))]
                 Some(message::Union::OsLogin(login)) => {
                     if self.peer_keyboard_enabled() {
-                        self.type_auto_login_password(login.password).await;
+                        let wake = cfg!(windows)
+                            && self.lr.my_platform == hbb_common::whoami::Platform::Ios.to_string();
+                        if !login.password.is_empty() {
+                            self.type_auto_login_password(login.password, wake).await;
+                        }
                     }
                     self.update_auto_disconnect_timer();
                 }
@@ -4854,6 +5065,8 @@ impl Connection<'_> {
             lock.subscribe(&old_service_name, self.inner.clone(), false);
         }
         lock.subscribe(&new_service_name, self.inner.clone(), true);
+        #[cfg(windows)]
+        self.cancel_touch();
         self.display_idx = display_idx;
         true
     }
@@ -5225,6 +5438,11 @@ impl Connection<'_> {
         if let Ok(q) = o.disable_keyboard.enum_value() {
             if q != BoolOption::NotSet {
                 self.disable_keyboard = q == BoolOption::Yes;
+                #[cfg(windows)]
+                if self.disable_keyboard {
+                    self.cancel_touch();
+                    self.pending_ios_login = None;
+                }
                 if let Some(s) = self.server.upgrade() {
                     s.write().unwrap().subscribe(
                         super::clipboard_service::NAME,
@@ -5545,11 +5763,47 @@ impl Connection<'_> {
         }
     }
 
+    fn next_probe(&mut self) -> Option<i64> {
+        if self.port_forward_socket.is_some() && self.authorized {
+            return None;
+        }
+        if let Some(_sent) = self.last_test_delay {
+            #[cfg(windows)]
+            if self.is_authed_remote_conn() {
+                return self.probe.retry(_sent.elapsed());
+            }
+            return None;
+        }
+        self.last_test_delay = Some(Instant::now());
+        #[cfg(windows)]
+        if self.is_authed_remote_conn() {
+            return Some(self.probe.start());
+        }
+        Some(0)
+    }
+
+    #[cfg(windows)]
+    fn log_receive_gap(&self, event: &str, last_rx: Instant) {
+        if self.is_authed_remote_conn() {
+            log::info!(
+                "#{} {}: rx_idle_ms={}, last_rtt_ms={}, pending_probe_ms={:?}, retries={}",
+                self.inner.id(),
+                event,
+                last_rx.elapsed().as_millis(),
+                self.network_delay,
+                self.last_test_delay.map(|sent| sent.elapsed().as_millis()),
+                self.probe.retries()
+            );
+        }
+    }
+
     async fn on_close(&mut self, reason: &str, lock: bool) {
         if self.closed {
             return;
         }
         self.closed = true;
+        #[cfg(windows)]
+        self.cancel_touch();
         #[cfg(windows)]
         self.privacy_preparation.take();
         // If voice A,B -> C, and A,B has voice call
@@ -5571,7 +5825,15 @@ impl Connection<'_> {
             #[cfg(target_os = "macos")]
             privacy_mode::macos::turn_off_before_lock(self.inner.id());
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            lock_screen().await;
+            {
+                #[cfg(windows)]
+                let deferred = privacy_mode::defer_display_lock(self.inner.id());
+                #[cfg(not(windows))]
+                let deferred = false;
+                if !deferred {
+                    lock_screen().await;
+                }
+            }
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let data = if self.chat_unanswered || self.file_transferred && cfg!(feature = "flutter") {
@@ -7134,6 +7396,10 @@ pub fn get_control_permission_state(
 pub struct AuthedConn {
     pub conn_id: i32,
     pub conn_type: AuthConnType,
+    #[cfg(windows)]
+    pub can_share_display: bool,
+    #[cfg(windows)]
+    pub lock_on_display_exit: bool,
     pub session_key: SessionKey,
     pub sender: mpsc::UnboundedSender<Data>,
     pub printer: bool,
@@ -7161,6 +7427,9 @@ mod raii {
         }
     }
 
+    // Do not let a new login race reset_all() from the last departing desktop.
+    #[cfg(windows)]
+    static DISPLAY_LIFECYCLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     pub struct AuthedConnID(i32, AuthConnType);
 
     impl AuthedConnID {
@@ -7185,17 +7454,31 @@ mod raii {
             session_key: SessionKey,
             sender: mpsc::UnboundedSender<Data>,
             lr: LoginRequest,
-        ) -> Self {
+            #[cfg(windows)] can_share_display: bool,
+        ) -> Option<Self> {
             let printer = conn_type == crate::server::AuthConnType::Remote
                 && crate::is_support_remote_print(&lr.version)
                 && lr.my_platform == hbb_common::whoami::Platform::Windows.to_string();
-            AUTHED_CONNS.lock().unwrap().push(AuthedConn {
+            let connection = AuthedConn {
+                #[cfg(windows)]
+                can_share_display,
+                #[cfg(windows)]
+                lock_on_display_exit: false,
                 conn_id,
                 conn_type,
                 session_key,
                 sender,
                 printer,
-            });
+            };
+            #[cfg(windows)]
+            {
+                let _guard = DISPLAY_LIFECYCLE.lock().unwrap();
+                if !privacy_mode::register_connection(connection) {
+                    return None;
+                }
+            }
+            #[cfg(not(windows))]
+            AUTHED_CONNS.lock().unwrap().push(connection);
             Self::check_wake_lock();
             use std::sync::Once;
             static _ONCE: Once = Once::new();
@@ -7208,7 +7491,7 @@ mod raii {
                     .unwrap()
                     .on_connection_open(conn_id);
             }
-            Self(conn_id, conn_type)
+            Some(Self(conn_id, conn_type))
         }
 
         fn check_wake_lock() {
@@ -7333,7 +7616,13 @@ mod raii {
             // Clear per-connection state to avoid stale behavior if conn ids are reused.
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             clear_relative_mouse_active(self.0);
+            #[cfg(windows)]
+            let _guard = DISPLAY_LIFECYCLE.lock().unwrap();
+            #[cfg(windows)]
+            let remote_count = privacy_mode::unregister_connection(self.0);
+            #[cfg(not(windows))]
             AUTHED_CONNS.lock().unwrap().retain(|c| c.conn_id != self.0);
+            #[cfg(not(windows))]
             let remote_count = AUTHED_CONNS
                 .lock()
                 .unwrap()
@@ -7481,6 +7770,20 @@ mod test {
     // The registry is process-global and the harness runs tests in parallel threads, so every
     // test that admits connections holds this first; a poisoned lock is still a lock.
     static UNAUTHORIZED_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(windows)]
+    #[test]
+    fn ios_login_waits_for_the_prompt_and_never_replays() {
+        let start = Instant::now();
+        let mut pending = Some((start, String::from("fixture")));
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(take_ios_login(&mut pending, at(1199)), None);
+        assert_eq!(take_ios_login(&mut pending, at(1200)).as_deref(), Some("fixture"));
+        assert_eq!(take_ios_login(&mut pending, at(2200)), None);
+        pending = Some((start, String::from("expired")));
+        assert_eq!(take_ios_login(&mut pending, at(3000)), None);
+        assert!(pending.is_none());
+    }
 
     fn unauthorized_count() -> usize {
         UNAUTHORIZED_CONNS.lock().unwrap().len()
@@ -7652,6 +7955,31 @@ mod test {
         let (accepted, addr) = listener.accept().await.unwrap();
         let served = Stream::Tcp(hbb_common::tcp::FramedStream::from(accepted, addr));
         (served, controller, addr)
+    }
+
+    #[tokio::test]
+    async fn probe_tag_survives_client_echo() {
+        let (mut host, mut controller, _) = stalled_incoming().await;
+        let mut probe = windows_probe::Probe::default();
+        let tag = probe.start();
+        let retry = probe.retry(Duration::from_secs(5)).unwrap();
+        crate::client::handle_test_delay(
+            TestDelay {
+                time: retry,
+                ..Default::default()
+            },
+            &mut controller,
+        )
+        .await;
+        let bytes = timeout(3000, host.next()).await.unwrap().unwrap().unwrap();
+        let reply = Message::parse_from_bytes(&bytes).unwrap();
+        let Some(message::Union::TestDelay(echo)) = reply.union else {
+            panic!("expected a delay response");
+        };
+        assert_eq!(echo.time, tag);
+        assert!(probe.accepts(echo.time));
+        probe.start();
+        assert!(!probe.accepts(echo.time));
     }
 
     // Live connections, not bookkeeping: with the limit reached by connections stalled in the
@@ -8243,6 +8571,10 @@ mod test {
         let conn = |conn_id, conn_type, session_key| AuthedConn {
             conn_id,
             conn_type,
+            #[cfg(windows)]
+            can_share_display: true,
+            #[cfg(windows)]
+            lock_on_display_exit: false,
             session_key,
             sender: mpsc::unbounded_channel().0,
             printer: false,

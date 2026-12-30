@@ -86,6 +86,7 @@ message LoginRequest {
   string avatar = 17;
   bytes trusted_device_v2_token = 18;
   bool trusted_device_v2_supported = 19;
+  bool watch_windows_lock = 1001;
 }
 
 message Terminal {
@@ -178,12 +179,21 @@ message TouchPanEnd {
   int32 y = 2;
 }
 
+message NativeContact {
+  uint32 id = 1; // 1..10, stable until lift
+  uint32 phase = 2; // 0 cancel all, 1 down, 2 update, 3 up
+  sint32 x = 3;
+  sint32 y = 4;
+  uint32 display = 5;
+}
+
 message TouchEvent {
   oneof union {
     TouchScaleUpdate scale_update = 1;
     TouchPanStart pan_start = 2;
     TouchPanUpdate pan_update = 3;
     TouchPanEnd pan_end = 4;
+    NativeContact native_contact = 1001;
   }
 }
 
@@ -872,6 +882,7 @@ message Misc {
     // is rebuilt, and held again, the next time it is shown, before any connection names it
     // by id again, so the shape just selected is always there to give.
     uint64 request_cursor_data = 39;
+    bool windows_locked = 1001;
   }
 }
 

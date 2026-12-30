@@ -112,6 +112,11 @@ pub fn check_privacy_mode() {
     };
 
     let cleanup = privacy_mode.turn_off_privacy(conn_id, None);
+    super::shared_display::notify_others(
+        conn_id,
+        PrivacyModeState::OffUnknown,
+        PRIVACY_MODE_IMPL,
+    );
     // The connection manager may be absent; notify the owner through its server channel.
     let notification = {
         let connections = crate::server::AUTHED_CONNS.lock().unwrap();
@@ -666,6 +671,12 @@ impl PrivacyMode for PrivacyModeImpl {
     }
 
     #[inline]
+    fn hand_over_privacy_screen(&mut self, next: i32) -> ResultType<()> {
+        // Keep the monitor, saved physical topology and input hook intact.
+        self.conn_id = next;
+        Ok(())
+    }
+
     fn pre_conn_id(&self) -> i32 {
         self.conn_id
     }

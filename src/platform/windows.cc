@@ -13,6 +13,57 @@
 #include <versionhelpers.h>
 #include <vector>
 #include <sddl.h>
+
+// Load on demand so the executable still starts on older Windows versions.
+namespace {
+const auto touchUser = GetModuleHandleW(L"user32.dll");
+const auto createTouch = reinterpret_cast<decltype(&CreateSyntheticPointerDevice)>(
+    GetProcAddress(touchUser, "CreateSyntheticPointerDevice"));
+const auto injectTouch = reinterpret_cast<decltype(&InjectSyntheticPointerInput)>(
+    GetProcAddress(touchUser, "InjectSyntheticPointerInput"));
+const auto destroyTouch = reinterpret_cast<decltype(&DestroySyntheticPointerDevice)>(
+    GetProcAddress(touchUser, "DestroySyntheticPointerDevice"));
+struct RemoteContact { uint32_t id, phase; int32_t x, y; };
+}
+
+extern "C" HSYNTHETICPOINTERDEVICE rd_touch_open() {
+    if (!createTouch || !injectTouch || !destroyTouch) return nullptr;
+    return createTouch(PT_TOUCH, 10, POINTER_FEEDBACK_DEFAULT);
+}
+
+extern "C" void rd_touch_close(HSYNTHETICPOINTERDEVICE device) {
+    if (device) destroyTouch(device);
+}
+
+extern "C" DWORD rd_touch_frame(HSYNTHETICPOINTERDEVICE device,
+                                 const RemoteContact* points, uint32_t count) {
+    if (!device || !points || count == 0 || count > 10) return ERROR_INVALID_PARAMETER;
+    POINTER_TYPE_INFO frame[10] = {};
+    const int left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    const int height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto& p = points[i];
+        const int64_t x = int64_t(p.x) - left, y = int64_t(p.y) - top;
+        if (x < 0 || x >= width || y < 0 || y >= height) return ERROR_INVALID_PARAMETER;
+        frame[i].type = PT_TOUCH;
+        auto& info = frame[i].touchInfo.pointerInfo;
+        info.pointerType = PT_TOUCH;
+        info.pointerId = p.id;
+        info.ptPixelLocation = {LONG(x), LONG(y)};
+        switch (p.phase) {
+        case 0: info.pointerFlags = POINTER_FLAG_CANCELED | POINTER_FLAG_UP; break;
+        case 1: info.pointerFlags = POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT; break;
+        case 2: info.pointerFlags = POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT; break;
+        case 3: info.pointerFlags = POINTER_FLAG_UP; break;
+        default: return ERROR_INVALID_PARAMETER;
+        }
+    }
+    if (injectTouch(device, frame, count)) return ERROR_SUCCESS;
+    const DWORD error = GetLastError();
+    return error ? error : ERROR_GEN_FAILURE;
+}
 #include <memory>
 
 #ifdef RUSTDESK_SCITER
